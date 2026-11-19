@@ -130,6 +130,29 @@ class MonitorTrainingPinningTests(unittest.TestCase):
                 else:
                     path.write_bytes(before)
 
+    def test_freeze_and_load_require_every_indexed_shard(self):
+        (self.model / "model.safetensors").unlink()
+        (self.model / "model.safetensors.index.json").write_text(json.dumps(
+            dict(weight_map={"layer.a": "weights-a.safetensors", "layer.b": "weights-b.safetensors"})))
+        (self.model / "weights-a.safetensors").write_bytes(b"first shard")
+        missing = self.model / "weights-b.safetensors"
+        output = self.root / "incomplete"
+        with self.environment(), mock.patch.object(pinning.artifacts, "digest") as file_digest, \
+                self.assertRaisesRegex(ValueError, "missing safetensors files.*weights-b.safetensors"):
+            pinning.freeze(self.model, self.settings_path, output)
+        file_digest.assert_not_called()
+        self.assertFalse(output.exists())
+        missing.write_bytes(b"second shard")
+        output, digest, _ = self.freeze_fixture()
+        missing.unlink()
+        with self.environment(), self.assertRaisesRegex(ValueError, "missing safetensors files.*weights-b.safetensors"):
+            pinning.load_contract(output / "contract.json", digest, self.model)
+
+    def test_snapshot_without_an_index_requires_the_unsharded_weights(self):
+        (self.model / "model.safetensors").unlink()
+        with self.assertRaisesRegex(ValueError, "missing safetensors files.*model.safetensors"):
+            pinning.snapshot_hashes(self.model)
+
     def test_optional_kernel_install_upgrade_and_removal_require_a_new_recipe(self):
         for package in pinning.OPTIONAL_PACKAGES:
             for index, (before, after) in enumerate(((None, "1.0"), ("1.0", "2.0"), ("1.0", None))):

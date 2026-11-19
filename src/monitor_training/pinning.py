@@ -33,13 +33,28 @@ def source_hashes():
     return {name: artifacts.digest(Path(__file__).parent / name) for name in SOURCES}
 
 
+def safetensors_weight_map(index_path):
+    """Read and validate shard names without accessing weights."""
+    index = json.loads(index_path.read_bytes())
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError("Invalid safetensors weight index")
+    if any(not isinstance(shard, str) or not shard.endswith(".safetensors") or Path(shard).name != shard
+           for shard in weight_map.values()):
+        raise ValueError("Safetensors index must name local shard files")
+    return weight_map
+
+
 def snapshot_hashes(model_root):
     """Pin local safetensors and tokenizer inputs, excluding repository/cache metadata."""
     root = Path(model_root)
     names = set(SNAPSHOT_FILES)
     index = root / "model.safetensors.index.json"
-    if index.is_file():
-        names.update(json.loads(index.read_bytes())["weight_map"].values())
+    required = set(safetensors_weight_map(index).values()) if index.is_file() else {"model.safetensors"}
+    missing = sorted(name for name in required if not (root / name).is_file())
+    if missing:
+        raise ValueError(f"Snapshot is missing safetensors files {missing}")
+    names.update(required)
     names.update(str(path.relative_to(root)) for path in root.glob("additional_chat_templates/*.jinja"))
     return {name: artifacts.digest(root / name) for name in sorted(names) if (root / name).is_file()}
 

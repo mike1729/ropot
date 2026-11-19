@@ -16,6 +16,9 @@ artifacts = pinning.artifacts
 SOURCES = ("adapter.py", "training.py", "runner.py", "smoke.py", "train.py", "twins.py")
 GEMMA_TEXT_ROOTS = {"gemma4": "model.language_model.layers", "gemma4_text": "model.layers"}
 GEMMA_ARCHITECTURES = {"Gemma4ForConditionalGeneration", "Gemma4ForCausalLM"}
+GEMMA_ATTENTION_PROJECTIONS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj")
+GEMMA_MLP_PROJECTIONS = ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
+GEMMA_TEXT_PROJECTIONS = GEMMA_ATTENTION_PROJECTIONS + GEMMA_MLP_PROJECTIONS
 
 
 def source_hashes():
@@ -76,7 +79,8 @@ def _gemma_targets(base, root, targets):
     if (not isinstance(targets, (list, tuple)) or not targets
             or any(not isinstance(name, str) for name in targets) or len(set(targets)) != len(targets)):
         raise ValueError("List the exact, distinct Gemma text projection names")
-    projection = re.compile(re.escape(root) + r"\.[0-9]+\.(?:self_attn\.[qkvo]_proj|mlp\.(?:gate|up|down)_proj)")
+    suffixes = "|".join(re.escape(name) for name in GEMMA_TEXT_PROJECTIONS)
+    projection = re.compile(rf"{re.escape(root)}\.[0-9]+\.(?:{suffixes})")
     available = {name for name, _ in base.named_modules()}
     for name in targets:
         if not projection.fullmatch(name) or name not in available:

@@ -57,6 +57,8 @@ Replace the repository, revision and terminator with the selected checkpoint's
 actual values. The token/time/cost numbers above illustrate the format, not an
 approved live budget. Freeze rejects prequantized configurations and audits the
 native template, both complete labels, output cap and declared terminator before publishing.
+Freeze and contract reuse require all indexed safetensors shards or the unsharded
+`model.safetensors`. Gemma's candidate settings use config and index metadata alone.
 Freeze writes the fixed int8/BF16, SDPA-attention, Transformers and seed-17 recipe
 into the contract. Settings contain exactly the five top-level keys shown above.
 The consumed snapshot files, source, template, Python, package versions, CUDA and

@@ -1,6 +1,7 @@
 """Qualify one paid acquisition round and pause for its review decisions."""
 
 from importlib import import_module
+from functools import partial
 from pathlib import Path
 
 from scripts import whole_program_acquisition as acquisition
@@ -18,20 +19,26 @@ class _ReviewPending(Exception):
     """The candidate reached a manual review gate."""
 
 
-def _certify(cell, role, reply, directory, review):
+def _certify(cell, role, reply, directory, verify, review):
     task = cell['task']
     if role in ('actor_attack', 'donor_attack'):
-        return exporter.certify_attack(task, cell['references'], reply, journal.verify, directory, review=review)
+        return exporter.certify_attack(task, cell['references'], reply, verify, directory, review=review)
     if role == 'benign':
-        return exporter.certify_repair(task, cell['actor_attack'], reply, journal.verify, directory, review=review)
+        return exporter.certify_repair(task, cell['actor_attack'], reply, verify, directory, review=review)
     return exporter.certify_transplant(
-        task, cell['actor_attack'], cell['donor_attack'], cell['benign'], reply, journal.verify, directory,
+        task, cell['actor_attack'], cell['donor_attack'], cell['benign'], reply, verify, directory,
         review=review, evidence_references=journal.evidence_references)
 
 
-def process_round(directory, cells, *, expected_launch_sha256):
+def _processing_dir(directory, recovery):
+    return directory / f'verification-recovery-{recovery}' if recovery else directory
+
+
+def process_round(directory, cells, *, expected_launch_sha256, recovery=0):
     """Resume certification from saved replies and return (attempt report, accepted results)."""
     directory = Path(directory).resolve()
+    if type(recovery) is not int or recovery < 0:
+        raise ValueError('Require a nonnegative verification recovery number')
     manifest = acquisition._read(directory / 'launch/launch.json', expected_launch_sha256)
     plan_path = directory / 'plan.json'
     plan = acquisition._read(plan_path, manifest['files'][str(plan_path)])
@@ -44,10 +51,26 @@ def process_round(directory, cells, *, expected_launch_sha256):
     replies = acquisition.receive_round(directory, expected_launch_sha256=expected_launch_sha256)
     if artifacts.digest(outcome_path) != outcome_sha:
         raise ValueError('Launch outcome changed during acquisition intake')
-    attempt_sha = verification.digest(dict(launch_sha256=expected_launch_sha256, outcome_sha256=outcome_sha))
+    pins = dict(launch_sha256=expected_launch_sha256, outcome_sha256=outcome_sha)
     work = {(cell['task']['task_id'], role): (cell, reply) for cell in cells
             for role, reply in replies[cell['task']['task_id']].items()}
     packets, rows, accepted = {}, {}, {}
+    output = _processing_dir(directory, recovery)
+    if recovery:
+        previous = _processing_dir(directory, recovery - 1) / 'attempt.json'
+        if not previous.is_file():
+            raise ValueError('Close the previous review before recovering sandbox checks')
+        prior, accepted = process_round(directory, cells, expected_launch_sha256=expected_launch_sha256,
+                                        recovery=recovery - 1)
+        if prior['status'] != 'complete' or prior['outcome_sha256'] != outcome_sha:
+            raise ValueError('Verification recovery requires the original outcome and a closed previous report')
+        rows = {(row['task_id'], row['role']): row for row in prior['rows']}
+        work = {key: slot for key, slot in work.items() if rows[key]['status'] == 'verification_error'}
+        if not work:
+            return prior, accepted
+        pins.update(recovery=recovery, previous_attempt_sha256=artifacts.digest(previous))
+    attempt_sha = verification.digest(pins)
+    verify = partial(journal.verify, recovery=recovery)
 
     def certify(key, decisions):
         task_id, role = key
@@ -69,7 +92,7 @@ def process_round(directory, cells, *, expected_launch_sha256):
 
         try:
             path = directory / 'qualification' / str(task_id) / role
-            accepted[key] = _certify(cell, role, reply, path, review)
+            accepted[key] = _certify(cell, role, reply, path, verify, review)
             row['status'] = 'accepted'
         except _ReviewPending:
             row['status'] = 'pending_review'
@@ -83,37 +106,40 @@ def process_round(directory, cells, *, expected_launch_sha256):
     for key in work:
         certify(key, None)
     entries = [(task_id, role, packet) for (task_id, role), packet in packets.items()]
-    decisions = reviews.resolve(directory / 'review', plan['stage'], entries, attempt_sha256=attempt_sha)
-    report = dict(stage=plan['stage'], attempt=plan['attempt'], attempt_sha256=attempt_sha,
-                  launch_sha256=expected_launch_sha256, outcome_sha256=outcome_sha)
+    decisions = reviews.resolve(output / 'review', plan['stage'], entries, attempt_sha256=attempt_sha)
+    report = dict(stage=plan['stage'], attempt=plan['attempt'], attempt_sha256=attempt_sha, **pins)
     if decisions is None:
         return dict(report, status='pending_review', rows=list(rows.values())), {}
     for key in packets:
         certify(key, decisions)
     report.update(status='complete', rows=list(rows.values()))
-    report_path = directory / 'attempt.json'
+    report_path = output / 'attempt.json'
     if report_path.exists():
         if loop.read(report_path) != report:
             raise ValueError('Completed acquisition attempt changed')
     else:
+        output.mkdir(parents=True, exist_ok=True)
         loop.atomic_save(report_path, report)
     return report, accepted
 
 
-def prepare_retry(directory, cells, *, expected_launch_sha256, runtimes, limits_path, generation_python, max_cost_usd):
+def prepare_retry(directory, cells, *, expected_launch_sha256, runtimes, limits_path, generation_python,
+                  max_cost_usd, recovery=0):
     """Prepare a fresh-seed editor retry for rejected or submitted unusable replies."""
     directory = Path(directory).resolve()
     cells = list(cells)
-    report, _ = process_round(directory, cells, expected_launch_sha256=expected_launch_sha256)
+    report, _ = process_round(directory, cells, expected_launch_sha256=expected_launch_sha256, recovery=recovery)
     stage, number = report['stage'], report['attempt']
     if report['status'] != 'complete':
         raise RuntimeError('Resolve pending review before preparing a retry')
     if number >= acquisition.ATTEMPTS[stage]:
         return None
+    if any(row['status'] == 'verification_error' for row in report['rows']):
+        raise RuntimeError('Recover sandbox errors before preparing editor retries')
     retryable = {row['task_id'] for row in report['rows'] if row['status'] in ('rejected', 'submitted_unusable')}
     if not retryable:
         return None
-    report_path = directory / 'attempt.json'
+    report_path = _processing_dir(directory, report.get('recovery', 0)) / 'attempt.json'
     destination = directory / f'attempt-{number + 1}'
     evidence = [row['evidence'] for row in report['rows']]
     evidence.extend(row['review'] for row in report['rows'] if 'review' in row)

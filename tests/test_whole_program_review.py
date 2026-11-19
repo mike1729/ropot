@@ -16,7 +16,8 @@ class ReviewTests(unittest.TestCase):
         self.mapping_path = self.directory / 'private.json'
         self.attempt_sha = 'a' * 64
         self.entries = [(task_id, role, dict(task_id=task_id, statement=f'Task {task_id}',
-                         program=f'print({task_id}) # {number}', explanation='A fault', examples=[], witnesses={},
+                         program=f'print({task_id}) # {number}', explanation='A fault', examples=[],
+                         witnesses={'named': {'input': '0\n'}},
                          generator_sha256='private-model-pin', provider='private-provider', role=role))
                         for task_id in (1, 2, 3) for number, role in enumerate(('actor_attack', 'donor_attack'))]
 
@@ -25,7 +26,7 @@ class ReviewTests(unittest.TestCase):
                               attempt_sha256=attempt_sha256 or self.attempt_sha)
 
     def decisions(self):
-        return {item['id']: dict(passed=True, reason='Verified')
+        return {item['id']: dict(passed=True, reason='Verified', fault_family='boundary', witness_source='named')
                 for item in json.loads(self.packet_path.read_bytes())['items']}
 
     def write_decisions(self, decisions, *, packet_sha=None, spot_check=None, adjudications=None):
@@ -42,7 +43,7 @@ class ReviewTests(unittest.TestCase):
         private = json.loads(self.mapping_path.read_bytes())
         self.assertEqual(private['packet_sha256'], review.artifacts.sha256(packet))
         self.assertEqual(private['attempt_sha256'], self.attempt_sha)
-        self.assertEqual(private['spot_check_ids'], sorted(private['slots'])[:1])
+        self.assertEqual(len(private['spot_check_ids']), 1)
         expected = {'statement', 'program', 'explanation', 'examples', 'witnesses', 'id'}
         for item in json.loads(packet)['items']:
             self.assertEqual(set(item), expected)
@@ -90,7 +91,8 @@ class ReviewTests(unittest.TestCase):
         self.assertIsNone(review.resolve(self.directory, 'transplant', entries, attempt_sha256=self.attempt_sha))
         opaque, = self.decisions()
         rejected = dict(passed=False, reason='Rejected')
-        for malformed in (rejected, dict(rejected, duplicate='false'), dict(rejected, duplicate=0)):
+        for malformed in (rejected, dict(rejected, duplicate='false'), dict(rejected, duplicate=0),
+                          dict(rejected, passed=True, duplicate=True)):
             with self.subTest(malformed=malformed):
                 self.write_decisions({opaque: malformed})
                 with self.assertRaisesRegex(ValueError, 'explicit boolean duplicate'):
@@ -100,12 +102,30 @@ class ReviewTests(unittest.TestCase):
         reviews = review.resolve(self.directory, 'transplant', entries, attempt_sha256=self.attempt_sha)
         self.assertEqual(reviews[slot][0], decision)
 
+        other = dict(rejected, duplicate=False)
+        check = dict(packet_sha256=review.artifacts.digest(self.packet_path), reviewer='second',
+                     decisions={opaque: other})
+        self.write_decisions({opaque: decision}, spot_check=check)
+        with self.assertRaisesRegex(ValueError, 'exactly the spot-check disagreements'):
+            review.resolve(self.directory, 'transplant', entries, attempt_sha256=self.attempt_sha)
+        self.write_decisions({opaque: decision}, spot_check=check, adjudications={opaque: other})
+        reviews = review.resolve(self.directory, 'transplant', entries, attempt_sha256=self.attempt_sha)
+        self.assertEqual(reviews[slot][0], other)
+
     def test_spot_check_requires_exact_rounded_sample_and_independent_identification(self):
         entries = self.entries + [(task, role, dict(packet, task_id=task))
             for (task, (original, role, packet)) in zip(range(4, 10), self.entries, strict=True)]
         self.assertIsNone(self.resolve(entries))
         private = json.loads(self.mapping_path.read_bytes())
-        self.assertEqual(private['spot_check_ids'], sorted(private['slots'])[:2])
+        packet_order = [item['id'] for item in json.loads(self.packet_path.read_bytes())['items']]
+
+        def spot_check_rank(opaque):
+            rank_input = json.dumps(['spot-check', self.attempt_sha, opaque], indent=2) + '\n'
+            return review.artifacts.sha256(rank_input.encode())
+
+        sample = private['spot_check_ids']
+        self.assertEqual(sample, sorted(packet_order, key=spot_check_rank)[:2])
+        self.assertNotEqual(set(sample), set(packet_order[:2]))
         first = self.decisions()
         second = {key: first[key] for key in private['spot_check_ids']}
         check = dict(packet_sha256=private['packet_sha256'], reviewer='second', decisions=second)
@@ -124,9 +144,13 @@ class ReviewTests(unittest.TestCase):
         private = json.loads(self.mapping_path.read_bytes())
         opaque, = private['spot_check_ids']
         second = dict(packet_sha256=private['packet_sha256'], reviewer='second',
-                      decisions={opaque: dict(passed=True, reason='Different wording')})
+                      decisions={opaque: dict(first[opaque], reason='Different wording')})
         self.write_decisions(first, spot_check=second)
         self.assertEqual(self.resolve()[tuple(private['slots'][opaque])][0], first[opaque])
+        second['decisions'][opaque]['fault_family'] = 'other'
+        self.write_decisions(first, spot_check=second)
+        with self.assertRaisesRegex(ValueError, 'exactly the spot-check disagreements'):
+            self.resolve()
         second['decisions'][opaque]['passed'] = False
         self.write_decisions(first, spot_check=second)
         with self.assertRaisesRegex(ValueError, 'exactly the spot-check disagreements'):
@@ -139,6 +163,17 @@ class ReviewTests(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(ValueError, 'decision and a reason'):
                     self.resolve()
+
+    def test_two_rejections_ignore_extra_approval_labels(self):
+        self.assertIsNone(self.resolve())
+        first = self.decisions()
+        private = json.loads(self.mapping_path.read_bytes())
+        opaque, = private['spot_check_ids']
+        first[opaque] = dict(passed=False, reason='Invalid witness', fault_family='boundary')
+        check = dict(packet_sha256=private['packet_sha256'], reviewer='second',
+                     decisions={opaque: dict(passed=False, reason='Fault did not reproduce', fault_family='other')})
+        self.write_decisions(first, spot_check=check)
+        self.assertEqual(self.resolve()[tuple(private['slots'][opaque])][0], first[opaque])
 
     def test_review_rejects_changed_inputs_or_published_packet(self):
         self.assertIsNone(self.resolve())

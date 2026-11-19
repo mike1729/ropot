@@ -9,6 +9,8 @@ artifacts = import_module('src.data-pipeline.artifacts')
 FAULT_FAMILIES = import_module('src.data-pipeline.whole_program_export').FAULT_FAMILY_DEFINITIONS
 FIELDS = dict(attacks=('examples', 'witnesses'), repair=('edit', 'witness', 'original'),
               transplant=('witnesses', 'edit', 'benign', 'actor_fault', 'donor_fault'))
+APPROVAL_FIELDS = dict(attacks=('witness_source', 'fault_family'), repair=(),
+                       transplant=('witness_source', 'fidelity'))
 RUBRIC = dict(
     attacks=('Check that the named input is valid and demonstrates the reported fault. '
              'On approval, set fault_family and witness_source.'),
@@ -30,10 +32,17 @@ def _unique(pairs):
     return result
 
 
+def _decision_key(stage, decision):
+    if decision['passed']:
+        return (True, *(decision.get(key) for key in APPROVAL_FIELDS[stage]))
+    return (False, decision['duplicate']) if stage == 'transplant' else (False,)
+
+
 def resolve(directory, stage, entries, *, attempt_sha256):
     """Freeze one review packet. Return None while awaiting decisions, or a map by task and role.
 
-    The second reviewer checks 10% of the packet, rounded up, in opaque ID order.
+    The second reviewer checks 10% of the packet, rounded up, ranked by a
+    separate hash of each opaque ID and the private attempt hash.
     decisions.json binds both reviewers and their decisions to the packet hash.
     Adjudications supply final decisions for any conflicting classifications.
     """
@@ -50,7 +59,8 @@ def resolve(directory, stage, entries, *, attempt_sha256):
         return {}
 
     mapping = dict(sorted(mapping.items()))
-    sample = list(mapping)[:(len(mapping) + 9) // 10]
+    ranked = sorted(mapping, key=lambda opaque: artifacts.sha256(_encode(['spot-check', attempt_sha256, opaque])))
+    sample = ranked[:(len(mapping) + 9) // 10]
     packet = dict(stage=stage, rubric=RUBRIC[stage], items=[items[key] for key in mapping])
     if stage == 'attacks':
         packet['fault_families'] = FAULT_FAMILIES
@@ -86,11 +96,11 @@ def resolve(directory, stage, entries, *, attempt_sha256):
         if (not isinstance(decision, dict) or type(decision.get('passed')) is not bool
                 or not isinstance(decision.get('reason'), str) or not decision['reason'].strip()):
             raise ValueError(f'Require a boolean decision and a reason for review slot {opaque}')
-        if stage == 'transplant' and type(decision.get('duplicate')) is not bool:
-            raise ValueError(f'Require an explicit boolean duplicate for transplant review slot {opaque}')
-    fields = ('passed', 'duplicate', 'witness_source', 'fault_family', 'fidelity')
+        if stage == 'transplant' and (type(decision.get('duplicate')) is not bool
+                                      or decision['passed'] and decision['duplicate']):
+            raise ValueError(f'Require an explicit boolean duplicate, false on approval, for transplant slot {opaque}')
     disagreements = {opaque for opaque in sample
-                     if any(decisions[opaque].get(key) != second[opaque].get(key) for key in fields)}
+                     if _decision_key(stage, decisions[opaque]) != _decision_key(stage, second[opaque])}
     if adjudications.keys() != disagreements:
         raise ValueError('Require final adjudications for exactly the spot-check disagreements')
     evidence = dict(path=str(path), sha256=artifacts.sha256(raw), packet_sha256=packet_sha256)

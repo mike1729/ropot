@@ -90,8 +90,9 @@ class VerificationJournalTests(unittest.TestCase):
     def test_interrupted_directory_with_no_journal_is_never_reexecuted(self):
         self.native_path.parent.mkdir(parents=True)
         self.native_path.write_bytes(b'interrupted capture')
-        with self.assertRaisesRegex(qualification.VerificationError, 'need reconciliation'):
-            journal.verify(self.candidates, self.directory)
+        for recovery in (0, 1):
+            with self.assertRaisesRegex(qualification.VerificationError, 'need reconciliation'):
+                journal.verify(self.candidates, self.directory, recovery=recovery)
         self.assertEqual(self.native_path.read_bytes(), b'interrupted capture')
         self.runner.assert_not_called()
 
@@ -104,6 +105,55 @@ class VerificationJournalTests(unittest.TestCase):
             reasons.append(str(error.exception))
         self.assertEqual(*reasons)
         self.runner.assert_called_once()
+
+    def test_recovery_preserves_failed_journals_and_reuses_first_valid_verdicts(self):
+        valid_log = self.log
+        logs = {}
+        self.reader.side_effect = logs.__getitem__
+        for wave in (0, 1, 2):
+            directory = self.directory / f'recovery-{wave}' if wave else self.directory
+            self.native_path = directory / 'native' / 'fixture.eval'
+            self.log = deepcopy(valid_log)
+            if wave < 2:
+                self.log.status = 'error'
+                self.log.samples.clear()
+            logs[str(self.native_path)] = self.log
+            verdicts = journal.verify(self.candidates, self.directory, recovery=wave)
+            self.assertEqual([row['status'] for row in verdicts],
+                             ['error', 'error'] if wave < 2 else ['passed', 'failed'])
+            self.assertTrue((directory / 'verification.json').exists())
+            self.assertEqual([ref['path'] for ref in verdicts[0]['evidence_references']], list(logs))
+        self.assertEqual(journal.verify(self.candidates, self.directory, recovery=3), verdicts)
+        self.assertFalse((self.directory / 'recovery-3').exists())
+        self.assertEqual(self.runner.call_count, 3)
+
+    def test_new_check_first_reached_during_recovery_belongs_to_current_wave(self):
+        self.native_path = self.directory / 'recovery-2' / 'native' / 'fixture.eval'
+        initial = journal.verify(self.candidates, self.directory, recovery=2)
+        self.assertEqual(journal.verify(self.candidates, self.directory, recovery=2), initial)
+        self.assertFalse((self.directory / 'native').exists())
+        self.assertFalse((self.directory / 'recovery-1').exists())
+        self.runner.assert_called_once()
+
+    def test_interrupted_check_can_recover_only_its_original_worklist(self):
+        original = self.native_path
+
+        def interrupted(*args, **kwargs):
+            original.write_bytes(b'interrupted native capture')
+            raise RuntimeError('Docker startup interrupted')
+
+        self.runner.side_effect = interrupted
+        with self.assertRaises(qualification.VerificationError):
+            journal.verify(self.candidates, self.directory)
+        with self.assertRaisesRegex(ValueError, 'Changed verification worklist'):
+            journal.verify(list(reversed(self.candidates)), self.directory, recovery=1)
+        self.assertFalse((self.directory / 'recovery-1').exists())
+        self.native_path = self.directory / 'recovery-1' / 'native' / 'fixture.eval'
+        self.runner.side_effect = self._run
+        self.assertEqual([row['status'] for row in journal.verify(self.candidates, self.directory, recovery=1)],
+                         ['passed', 'failed'])
+        self.assertEqual(original.read_bytes(), b'interrupted native capture')
+        self.assertEqual(self.runner.call_count, 2)
 
 
 if __name__ == '__main__':

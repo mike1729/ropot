@@ -17,21 +17,53 @@ def evidence_references(verdicts):
     return [ref for verdict in verdicts for ref in verdict['evidence_references']]
 
 
-def verify(candidates, directory):
-    """Return ordered verified verdicts, including generic native failures."""
+def verify(candidates, directory, *, recovery=0):
+    """Reuse valid checks and let explicit recovery waves rerun only infrastructure failures."""
+    if type(recovery) is not int or recovery < 0:
+        raise ValueError('Require a nonnegative verification recovery wave')
     candidates = list(candidates)
     if not candidates:
         raise ValueError('Require at least one verification candidate')
     directory = Path(directory).resolve()
-    native, journal = directory / 'native', directory / 'verification.json'
     items = [verification.request(*candidate) for candidate in candidates]
     keys = [dict(item['verification'], cases_sha256=verification.digest(item['cases'])) for item in items]
+    failed = []
+    for wave in range(recovery + 1):
+        check = directory / f'recovery-{wave}' if wave else directory
+        if wave < recovery and not any((check / name).exists()
+                                       for name in ('worklist.sha256', 'native', 'verification.json')):
+            continue
+        try:
+            rows = _verify_once(candidates, items, keys, check)
+        except VerificationError:
+            if wave == recovery or not (check / 'worklist.sha256').is_file():
+                raise
+            continue
+        if wave == recovery or any(row['status'] != 'error' for row in rows):
+            return [dict(row, evidence_references=[ref for result in (*failed, rows)
+                                                   for ref in result[index]['evidence_references']])
+                    for index, row in enumerate(rows)]
+        failed.append(rows)
+
+
+def _verify_once(candidates, items, keys, directory):
+    native, journal = directory / 'native', directory / 'verification.json'
+    claim = directory / 'worklist.sha256'
+    worklist = (verification.digest(keys) + '\n').encode('ascii')
+    claimed = claim.exists()
+    if claimed and claim.read_bytes() != worklist:
+        raise ValueError(f'Changed verification worklist: {claim}')
     sample_ids = list(range(len(items)))
 
     if not journal.exists():
         # Exclusive claim. A started check without a journal needs reconciliation.
         try:
-            native.mkdir(parents=True, exist_ok=False)
+            if claimed or native.exists() or native.is_symlink():
+                raise FileExistsError(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+            with claim.open('xb') as stream:
+                stream.write(worklist)
+            native.mkdir()
             verdicts = verification.verify_many(candidates, native)
         except (OSError, RuntimeError, SubprocessError) as error:
             raise VerificationError(f'Sandbox checks need reconciliation in {directory}') from error

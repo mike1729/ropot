@@ -204,6 +204,15 @@ records infrastructure errors per slot so peers can still reach review.
 Give the second reviewer only the packet items listed under `spot_check_ids`
 in `review/private.json`. `decisions.json` holds `reviewer`, `decisions`,
 `spot_check` and `adjudications` alongside `packet_sha256`.
+Spot-check IDs come from a separate private hash ordering. Adjudication
+resolves disagreements that affect certification or retry eligibility.
+
+After closing the original review, call `process_round(..., recovery=1)` to
+recover every slot with a sandbox error using the saved provider replies.
+Recovery keeps the failed logs and prior decisions, reuses valid checks, and
+writes its own review packet and attempt report. Use the next recovery number
+after closing that report if sandbox errors persist. Pass the completed recovery
+number to `prepare_retry` for editor attempts.
 
 `prepare_retry` preflights rejected or submitted-but-unusable editor attempts
 within the three-attempt limit. Duplicates and unresolved submissions stay out

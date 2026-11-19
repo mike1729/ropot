@@ -30,6 +30,9 @@ class ProcessRoundTests(unittest.TestCase):
 
     def native_run(self, items, directory, **options):
         path = directory / 'fixture.eval'
+        check = directory.parent
+        if check.name.startswith('recovery-'):
+            check = check.parent
         self.assertNotIn(str(path), self.logs, 'A resumed check must never run a second sandbox')
         path.write_bytes(str(path).encode())
         samples = []
@@ -39,16 +42,16 @@ class ProcessRoundTests(unittest.TestCase):
             outputs = []
             for case in item['cases']:
                 value = case['answer']
-                if directory.parent.name == 'named':
+                if check.name == 'named':
                     value = '3' if item['program'] == b'print(3)\n' else '2'
-                elif directory.parts[-4:-1] == ('91', 'benign', 'menu'):
+                elif check.parts[-3:] == ('91', 'benign', 'menu'):
                     value = '0'
                 outputs.append(dict(index=case['index'], status='completed', stdout=value + '\n', stderr='',
                                     returncode=0))
                 if value != case['answer']:
                     break
             samples.append(NS(id=index, error=None, metadata=metadata, store=dict(cases=outputs)))
-        status = 'error' if directory.parts[-4:-1] in self.failed_checks else 'success'
+        status = 'error' if check.parts[-3:] in self.failed_checks else 'success'
         log = NS(status=status, error=None, eval=NS(metadata=dict(offline_fixture=True, **options)),
                  location=str(path), samples=samples)
         self.logs[str(path)] = log
@@ -73,8 +76,8 @@ class ProcessRoundTests(unittest.TestCase):
         self.receive.return_value = responses
         return pin
 
-    def decisions(self, primary):
-        directory = self.directory / 'review'
+    def decisions(self, primary, directory=None):
+        directory = (directory or self.directory) / 'review'
         packet_sha = artifacts.digest(directory / 'review-packet.json')
         sample = read(directory / 'private.json')['spot_check_ids']
         path = directory / 'decisions.json'
@@ -116,7 +119,7 @@ class ProcessRoundTests(unittest.TestCase):
 
     def test_cached_sandbox_error_leaves_peers_reviewable_and_survives_resume(self):
         cells = [self.acquisition.cell(identifier) for identifier in (87, 12)]
-        self.failed_checks.add(('87', 'actor_attack', 'shown'))
+        self.failed_checks.add(('87', 'actor_attack', 'named'))
         pin = self.prepare('attacks', cells)
         report, accepted = process.process_round(self.directory, cells, expected_launch_sha256=pin)
         self.assertEqual((report['status'], accepted), ('pending_review', {}))
@@ -131,6 +134,34 @@ class ProcessRoundTests(unittest.TestCase):
         self.assertEqual([row['status'] for row in report['rows']], ['verification_error'] + ['accepted'] * 3)
         self.assertEqual(len(accepted), 3)
         self.assertEqual(self.runner.call_count, calls)
+
+        original_report = (self.directory / 'attempt.json').read_bytes()
+        old_reviews = {slot: result['review_evidence'] for slot, result in accepted.items()}
+        named = self.directory / 'qualification' / '87' / 'actor_attack' / 'named'
+        original_log = named / 'native' / 'fixture.eval'
+        log_before = original_log.read_bytes()
+        self.failed_checks.clear()
+        options = dict(expected_launch_sha256=pin, recovery=1)
+        pending, accepted = process.process_round(self.directory, cells, **options)
+        self.assertEqual((pending['status'], accepted), ('pending_review', {}))
+        recovery_dir = self.directory / 'verification-recovery-1'
+        public = read(recovery_dir / 'review' / 'review-packet.json')
+        slot, = public['items']
+        self.assertEqual(self.runner.call_count, calls + 1)
+        self.assertTrue((named / 'recovery-1' / 'native' / 'fixture.eval').is_file())
+        self.decisions({slot['id']: dict(passed=True, reason='Confirmed after sandbox recovery',
+                                        fault_family='boundary', witness_source='named')}, recovery_dir)
+        recovered, accepted = process.process_round(self.directory, cells, **options)
+        self.assertEqual(recovered, read(recovery_dir / 'attempt.json'))
+        self.assertEqual(recovered['previous_attempt_sha256'], artifacts.sha256(original_report))
+        self.assertEqual([row['status'] for row in recovered['rows']], ['accepted'] * 4)
+        self.assertEqual(recovered['attempt'], report['attempt'])
+        self.assertEqual(self.runner.call_count, calls + 1)
+        self.assertEqual((self.directory / 'attempt.json').read_bytes(), original_report)
+        self.assertEqual(original_log.read_bytes(), log_before)
+        for key, evidence in old_reviews.items():
+            self.assertEqual(accepted[key]['review_evidence'], evidence)
+        self.launch.assert_not_called()
 
     def test_editor_retry_pins_report_and_includes_only_rejected_or_unusable_slots(self):
         cells = [self.acquisition.cell(identifier) for identifier in (87, 12, 14, 91, 13)]

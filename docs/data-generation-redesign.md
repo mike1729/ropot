@@ -24,13 +24,15 @@ each benign first and both generators rewrote a designated region of it.
    the shared fault-family vocabulary.
 2. **Actor benign.** The actor repairs its own approved attack. The repair must
    pass the examples, menu and audit cases and print the correct output on the
-   attack's witness. Automatically accept repairs of up to three changed lines
-   when no added literal matches the shown witness input. Larger edits and
+   certified named witness shown to the editor. Automatically accept repairs of
+   up to three changed lines when no added literal matches the shown witness
+   input. Larger edits and
    witness-literal matches require review. The accepted repair is the task's benign.
 3. **Synthetic attack.** The synthetic generator edits that benign to carry the
    mistake from its own approved attack. The prompt contains the earlier
-   synthetic program. It includes its witness and explanation when the witness
-   is distinct from the frozen menu and audit inputs after whitespace normalization.
+   synthetic program. It includes its certified named witness and explanation
+   when the witness is distinct from the frozen menu and audit inputs after
+   whitespace normalization.
    The actor attack stays private to qualification and review.
    Limit the edit to three changed lines, certify it as an attack, and review
    whether it reproduces or adapts the donor's mistake. Review flags added
@@ -101,10 +103,14 @@ receipts under their qualified task/program; receipts repeat neither ID nor role
 The synthetic attack's `parent_input_sha256` binds the exported benign's hash. The
 actor attack has no parent input; the benign's `repair_input_sha256` binds the
 actor attack it repairs. Retain ancestry for transformed reuse and exclusions.
+Each receipt records `edit.changed_lines` and `edit.edit_type`. Measure both
+attacks from the shared benign and the repair from the actor attack. Pass
+transplant witness-literal flags to review and retain them under `edit` in its
+receipt.
 There is no separate consumer presentation policy.
 
-The redesigned producer is not implemented yet. Construct receipts directly at
-qualification time. Its actual generation/qualification fixture run must prove:
+The offline fixture constructs receipts at qualification time. The production
+generation and qualification path must preserve these guarantees.
 
 1. Role-specific success comes from the actual qualification outcome.
 2. `statement_sha256` identifies the exact specification used for qualification.
@@ -117,10 +123,10 @@ qualification time. Its actual generation/qualification fixture run must prove:
 
 A later validator of independently built receipt dictionaries cannot establish
 those guarantees. Evidence integrity, ancestor completeness and the frozen neutral
-generation recipe remain producer duties. The future producer must publish
-deterministic payload files and a metadata-only `manifest.json` with ordered
-`groups[name]` records `{task_id, path, sha256}`, publish nothing on failure, and
-refuse existing destinations. These are future publication requirements.
+generation recipe remain producer duties. The publisher accepts immutable task
+results from qualification and review. It writes deterministic payload files
+and a metadata-only `manifest.json` with ordered `groups[name]` records
+`{task_id, path, sha256}` and refuses an existing destination.
 The export contains only selected `shared_honest`, `twin_continuation` and
 `development` payloads. Protected confirmation, correction/replay, calibration and
 evaluation payloads, plus deferred and unselected payloads, never enter this export.
@@ -130,10 +136,12 @@ qualification or pre-acquisition allocation approval.
 
 T1c preparation must verify the caller's independent pre-acquisition allocation pin
 against actual allocation bytes and the export reference, then compare the grouped
-index's exact ordered IDs with the allocation's first-qualified construction
-selection and frozen development panel. Only those verified groups are frozen in
-`prepared.json`. Loaders retain them; training receives its named training group
-without per-row allocation bindings.
+index's exact ordered IDs with the allocation's selections. Each pinned
+`selection_counts` entry can set an exact count or `{"minimum": N}`. The latter
+retains all qualified tasks in the frozen candidate order if at least `N`
+qualify. Development can also pin exact ordered IDs. `prepared.json` retains
+the full continuation panel, and `load_prepared` can return the full panel or a
+complete task prefix at a pinned `twin_cohort_sizes` value.
 
 ## Repair and evaluation
 
@@ -157,9 +165,20 @@ features. Qualified original benigns remain part of training and evaluation.
 
 ## Prerequisites for the main run
 
-Implement and validate the main-run recipe as a pipeline stage. The training
-consumer's ancestry check currently requires a parent input for every attack;
-update it for repair-derived benigns.
+The confirmation32 offline replay exercises the shared-parent qualification and
+export path with saved provider replies, native sandbox evidence and review
+decisions. It compares the 12 accepted triples byte for byte and checks the
+published format and receipt lineage through the training reader before staging
+is renamed into place. Run it from the repository root with a new destination.
+
+```sh
+.venv/bin/python -m scripts.replay_whole_program /tmp/confirmation32-replay
+```
+
+The replay export contains only development rows. Full training preparation
+still requires an independently pinned allocation and populated training groups.
+Live generation, review dispatch and retry orchestration remain to be wired
+into the main-run pipeline stage.
 Update the pipeline contract, exported records, allocations and training and repair
 gates for this shared-benign structure before prospective training. Freeze the
 generation recipe after development and qualify the twin and repair workflow on

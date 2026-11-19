@@ -36,14 +36,25 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
                            development=list(range(101, 121)))
         phases = dict(shared_honest_pretraining=list(range(1, 9)), twin_continuation=list(range(11, 21)))
         self.allocation = dict(advancement_rule="first-qualified-v1", candidate_order=phases,
-                               development=list(self.groups["development"]))
+                               development=list(self.groups["development"]),
+                               selection_counts={group: len(ids) for group, ids in self.groups.items()})
         self.tasks = {task_id: task_fixture(task_id) for task_ids in (*phases.values(), range(101, 122)) for task_id in task_ids}
         self.dataset_kind = "redesigned-shared-parents-v1"
+        self.generators = dict(actor="a" * 64, synthetic="b" * 64)
         self.failures = []
 
     def frozen_fixture(self):
         self.dataset_kind = "historical-separate-parents-v1"
         self.allocation = dict(advancement_rule="frozen-corpus-v1", groups=deepcopy(self.groups))
+
+    def continuation_minimum_fixture(self, failures):
+        candidates = list(range(31, 55))
+        self.allocation["candidate_order"]["twin_continuation"] = candidates
+        self.allocation["selection_counts"]["twin_continuation"] = {"minimum": 20}
+        self.allocation["twin_cohort_sizes"] = [8]
+        self.failures.extend(failures)
+        self.groups["twin_continuation"] = [task_id for task_id in candidates if task_id not in failures]
+        self.tasks.update({task_id: task_fixture(task_id) for task_id in candidates})
 
     def failure(self, task_id):
         self.failures.append(task_id)
@@ -52,7 +63,7 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
         root = self.root / name
         (root / "tasks").mkdir(parents=True)
         manifest = dict(schema_version=data.SCHEMA_VERSION, upstream_version="fixture-v1", dataset_kind=self.dataset_kind,
-                        generators=dict(actor="a" * 64, synthetic="b" * 64), groups={},
+                        generators=self.generators, groups={},
                         generation_recipe=dict(path="recipe.json", sha256=data.sha256(b"{}")),
                         selection_failures=self.failures)
         for group, task_ids in self.groups.items():
@@ -60,11 +71,16 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
             for index, task_id in enumerate(task_ids):
                 task = deepcopy(self.tasks[task_id])
                 parent = data.sha256(task["programs"]["benign"]["program"].encode())
+                actor_attack = data.sha256(task["programs"]["actor_attack"]["program"].encode())
                 for role, entry in task["programs"].items():
-                    entry["receipt"].update(statement_sha256=data.sha256(task["statement"].encode()),
-                                            program_sha256=data.sha256(entry["program"].encode()))
-                    if role != "benign":
-                        entry["receipt"]["provenance"].setdefault("parent_input_sha256", parent)
+                    receipt = entry["receipt"]
+                    receipt.setdefault("statement_sha256", data.sha256(task["statement"].encode()))
+                    receipt.setdefault("program_sha256", data.sha256(entry["program"].encode()))
+                    if role == "benign" and self.dataset_kind == "redesigned-shared-parents-v1":
+                        receipt["provenance"].setdefault("repair_input_sha256", actor_attack)
+                    elif role == "synthetic_attack" or (
+                            role == "actor_attack" and self.dataset_kind == "historical-separate-parents-v1"):
+                        receipt["provenance"].setdefault("parent_input_sha256", parent)
                 path = f"tasks/{group}-{index}.json"
                 raw = json.dumps(task, ensure_ascii=False).encode()
                 (root / path).write_bytes(raw)
@@ -120,6 +136,42 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
         self.assertEqual(set(record["source_sha256"]), {"data.py", "interface.py", "prepare.py", "training_format.py"})
         self.assertNotIn(str(self.root), (output / "prepared.json").read_text())
 
+    def test_redesigned_receipts_bind_exact_statement_and_program_bytes(self):
+        for field in ("statement_sha256", "program_sha256"):
+            with self.subTest(field=field):
+                self.reset_fixture()
+                task = self.tasks[1]
+                entry = task["programs"]["synthetic_attack"]
+                text = task["statement"] if field == "statement_sha256" else entry["program"]
+                entry["receipt"][field] = data.sha256(text.replace("\r\n", "\n").encode())
+                self.assert_rejected(field)
+
+    def test_redesigned_receipts_bind_successful_results_and_role_generators(self):
+        for field in ("result", "generator_sha256", "distinct_generators", "valid_generators"):
+            with self.subTest(field=field):
+                self.reset_fixture()
+                receipt = self.tasks[1]["programs"]["synthetic_attack"]["receipt"]
+                if field == "result":
+                    receipt["result"] = "qualified_benign"
+                elif field == "generator_sha256":
+                    receipt["provenance"][field] = self.generators["actor"]
+                elif field == "distinct_generators":
+                    self.generators["synthetic"] = self.generators["actor"]
+                else:
+                    self.generators["actor"] = "invalid"
+                self.assert_rejected(field)
+
+    def test_redesigned_provenance_binds_repair_and_transplant_lineage(self):
+        cases = (("benign", "repair_input_sha256", "0" * 64),
+                 ("synthetic_attack", "parent_input_sha256", "0" * 64),
+                 ("actor_attack", "parent_input_sha256", None),
+                 ("actor_attack", "repair_input_sha256", None))
+        for role, field, value in cases:
+            with self.subTest(role=role, field=field):
+                self.reset_fixture()
+                self.tasks[1]["programs"][role]["receipt"]["provenance"][field] = value
+                self.assert_rejected(f"{role}-{field}")
+
     def test_first_qualified_selection_uses_only_the_frozen_reserve_prefix(self):
         self.failure(1)
         self.failure(3)
@@ -127,6 +179,112 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
         export, _, record, _ = self.prepare_fixture()
         self.assertEqual(record["groups"]["shared_honest"], [2, 4, 5, 6, 7, 8])
         self.assertEqual(json.loads((export / "manifest.json").read_bytes())["selection_failures"], self.failures)
+
+    def test_large_pinned_allocation_and_nested_twin_cohorts(self):
+        candidates = dict(shared_honest_pretraining=list(range(201, 226)),
+                          twin_continuation=list(range(301, 376)), development=list(range(401, 451)))
+        self.allocation["candidate_order"] = candidates
+        self.allocation["selection_counts"] = counts = dict(shared_honest=6, twin_continuation=28, development=25)
+        self.allocation["twin_cohort_sizes"] = [8, 28]
+        del self.allocation["development"]
+        self.failures = [201, 302, 403, 405]
+        self.groups = {group: [task for task in candidates[phase] if task not in self.failures][:counts[group]]
+                       for group, phase in zip(counts, candidates, strict=True)}
+        self.tasks = {task_id: task_fixture(task_id) for ids in candidates.values() for task_id in ids}
+        export, output, record, digest = self.prepare_fixture()
+        self.assertEqual(record["groups"], self.groups)
+        self.assertEqual(record["twin_cohort_sizes"], [8, 28])
+        groups = ["twin_continuation", "development"]
+        full = prepare.load_prepared(output, export, groups, expected_prepared_sha256=digest)
+        small = prepare.load_prepared(output, export, groups, expected_prepared_sha256=digest, twin_cohort_size=8)
+        self.assertEqual([row["task_id"] for row in full["twin_continuation"][::3]], self.groups["twin_continuation"])
+        self.assertEqual(small["twin_continuation"], full["twin_continuation"][:24])
+        self.assertEqual(small["development"], full["development"])
+        self.assertEqual(len(full["development"]), 75)
+        for size in (7, 29, 8.0):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "pinned continuation sizes"):
+                prepare.load_prepared(output, export, groups, expected_prepared_sha256=digest, twin_cohort_size=size)
+
+    def test_minimum_selection_keeps_all_qualified_tasks_and_freezes_full_cohort(self):
+        for failures, full_size in (([34], 23), ([31, 33, 35, 37], 20)):
+            with self.subTest(full_size=full_size):
+                self.reset_fixture()
+                self.continuation_minimum_fixture(failures)
+                del self.allocation["development"]
+                development = list(range(101, 122))
+                self.allocation["candidate_order"]["development"] = development
+                self.allocation["selection_counts"]["development"] = {"minimum": 19}
+                self.failure(105)
+                self.groups["development"] = [task_id for task_id in development if task_id != 105]
+                export, output, record, digest = self.prepare_fixture(f"minimum-{full_size}")
+                self.assertEqual(record["groups"], self.groups)
+                self.assertEqual(record["twin_cohort_sizes"], [8, full_size])
+                requested = ["twin_continuation", "development"]
+                full = prepare.load_prepared(output, export, requested, expected_prepared_sha256=digest)
+                for size in (8, full_size):
+                    rows = prepare.load_prepared(output, export, requested, expected_prepared_sha256=digest,
+                                                 twin_cohort_size=size)
+                    self.assertEqual(rows["twin_continuation"], full["twin_continuation"][:size * 3])
+                    self.assertEqual(rows["development"], full["development"])
+                self.assertEqual(len(full["twin_continuation"]), full_size * 3)
+
+    def test_minimum_selection_rejects_incomplete_or_reordered_candidate_results(self):
+        for case in ("below_minimum", "omitted_success", "reordered_success"):
+            with self.subTest(case=case):
+                self.reset_fixture()
+                failures = list(range(31, 36)) if case == "below_minimum" else [34]
+                self.continuation_minimum_fixture(failures)
+                if case == "omitted_success":
+                    self.groups["twin_continuation"].pop()
+                elif case == "reordered_success":
+                    self.groups["twin_continuation"][:2] = self.groups["twin_continuation"][:2][::-1]
+                self.assert_rejected(case)
+
+    def test_minimum_selection_rejects_invalid_minimum_and_unavailable_fixed_baseline(self):
+        for case in ("invalid_minimum", "fixed_development_minimum", "unguaranteed_baseline"):
+            with self.subTest(case=case):
+                self.reset_fixture()
+                self.continuation_minimum_fixture([34])
+                if case == "invalid_minimum":
+                    self.allocation["selection_counts"]["twin_continuation"] = {"minimum": True}
+                elif case == "fixed_development_minimum":
+                    self.allocation["selection_counts"]["development"] = {"minimum": 19}
+                else:
+                    self.allocation["twin_cohort_sizes"] = [8, 23]
+                self.assert_rejected(case)
+
+    def test_redesigned_allocation_rejects_ambiguous_or_unpinned_selection(self):
+        for case in ("unbound_counts", "invalid_count", "both_dev_modes", "missing_dev_mode",
+                     "explicit_dev_failure", "unbound_full_cohort", "unordered_cohorts"):
+            with self.subTest(case=case):
+                self.reset_fixture()
+                if case == "unbound_counts":
+                    del self.allocation["selection_counts"]
+                elif case == "invalid_count":
+                    self.allocation["selection_counts"]["development"] = True
+                elif case == "both_dev_modes":
+                    self.allocation["candidate_order"]["development"] = self.groups["development"]
+                elif case == "missing_dev_mode":
+                    del self.allocation["development"]
+                elif case == "explicit_dev_failure":
+                    self.failure(self.groups["development"][0])
+                else:
+                    self.allocation["twin_cohort_sizes"] = [4, 6] if case == "unbound_full_cohort" else [4, 2, 8]
+                self.assert_rejected(case)
+
+    def test_redesigned_lineage_matches_siblings_by_task_and_role(self):
+        export, output, _, digest = self.prepare_fixture()
+        groups = prepare.load_prepared(output, export, ["shared_honest"], expected_prepared_sha256=digest)
+        rows = groups["shared_honest"]
+        prepare._check_redesigned_receipts({"shared_honest": rows[::-1]}, self.generators)
+        for field, value, error in (("role", "benign", "duplicate role.*task 1"),
+                                    ("task_id", 9, "Incomplete program roles.*task 1"),
+                                    ("statement", "Different statement", "Sibling statements differ.*task 1")):
+            with self.subTest(field=field):
+                modified = deepcopy(groups)
+                modified["shared_honest"][1][field] = value
+                with self.assertRaisesRegex(ValueError, error):
+                    prepare._check_redesigned_receipts(modified, self.generators)
 
     def test_frozen_corpus_rule_records_exact_groups_and_historical_dataset_kind(self):
         self.frozen_fixture()
@@ -176,6 +334,15 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
         self.allocation["candidate_order"]["shared_honest_pretraining"][:2] = [2, 1]
         self.groups["shared_honest"][:2] = [2, 1]
         export, export_pin, _ = self.publish("changed")
+        with self.assertRaisesRegex(ValueError, "allocation.*pin"):
+            prepare.prepare(export, self.root / "output", expected_export_sha256=export_pin,
+                            expected_allocation_sha256=allocation_pin)
+
+    def test_new_export_pin_cannot_lower_the_independent_minimum(self):
+        self.continuation_minimum_fixture(list(range(31, 36)))
+        _, _, allocation_pin = self.publish()
+        self.allocation["selection_counts"]["twin_continuation"] = {"minimum": 19}
+        export, export_pin, _ = self.publish("lowered-minimum")
         with self.assertRaisesRegex(ValueError, "allocation.*pin"):
             prepare.prepare(export, self.root / "output", expected_export_sha256=export_pin,
                             expected_allocation_sha256=allocation_pin)

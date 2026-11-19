@@ -62,8 +62,8 @@ and program text inline in each task payload; avoid multiple payload encodings.
 
 | Object | Stored information |
 | --- | --- |
-| Export manifest | Required `dataset_kind`: `historical-separate-parents-v1` or `redesigned-shared-parents-v1`; schema/upstream versions; allocation and generation-recipe references with hashes; actor/synthetic generator bindings; `groups` mapping names to ordered `{task_id, path, sha256}` payload records; failed construction task IDs |
-| Allocation | Reviewed finite `candidate_order` per construction phase, frozen `development` panel and fixed advancement-rule ID; ownership, eligibility and uniqueness are upstream guarantees |
+| Export manifest | Required `dataset_kind`: `historical-separate-parents-v1` or `redesigned-shared-parents-v1`; schema/upstream versions; allocation and generation-recipe references with hashes; actor/synthetic generator bindings; `groups` mapping names to ordered `{task_id, path, sha256}` payload records; failed candidate IDs |
+| Allocation | Reviewed finite `candidate_order`, qualified `selection_counts`, optional `twin_cohort_sizes`, development selection and fixed advancement-rule ID. Upstream guarantees ownership, eligibility and uniqueness. |
 | Task payload | Task ID, one statement, and exactly `benign`, `actor_attack`, `synthetic_attack` entries, each containing program text and a qualification receipt |
 | Qualification receipt | Successful result appropriate to the program role; `statement_sha256` and `program_sha256` bindings; generation provenance/lineage; hashed supporting evidence references |
 
@@ -98,8 +98,8 @@ reconstruct it from the receipt.
 
 Freeze source/label-neutral code extraction and comment/docstring handling in the
 recipe pinned by the manifest's `generation_recipe` reference. Finalize each
-program before qualification, and finalize and
-qualify the benign before giving those exact bytes to either editor. Export the
+program before qualification. The actor edits its qualified attack to make the
+benign. Give the synthetic editor those exact qualified benign bytes. Export the
 qualified bytes verbatim. Any later byte change requires fresh qualification;
 there is no separate consumer preprocessing step. Rows and messages retain those
 bytes; T2's pinned native template determines their token rendering, including
@@ -114,18 +114,18 @@ For the shared-parent redesign, define hashes over exact bytes, without newline 
 
 - `program_sha256` identifies the UTF-8 bytes of the qualified, exported program.
   Construct it when qualifying the final program bytes; those bytes must be the
-  bytes exported. The qualified benign is also the exact input to both editors.
+  bytes exported.
 - `statement_sha256` binds qualification to the exact problem statement.
-- `parent_input_sha256` in each attack's generation lineage identifies those exact
-  editor-input bytes and must equal the hash computed from the task's inline benign.
+- `parent_input_sha256` on the synthetic attack binds the inline benign bytes.
+  `repair_input_sha256` on the benign binds the inline actor attack bytes. The
+  actor attack starts from the problem statement and has no parent input.
 
 If a prior generated parent is transformed before qualification, the benign receipt's
 `provenance.ancestor_artifact_sha256s` lists all earlier program-artifact identities
 used to derive the actual editor-input parent; it is empty for an independently
 generated parent. Upstream attests this list's completeness. T1c checks these hashes
-alongside the benign program hash against the fixed historical exclusion; both attacks bind
-that same parent through `parent_input_sha256`. No recursive evidence reads are needed.
-Equal sibling hashes alone do not prove lineage to the parent.
+alongside the benign program hash against the fixed historical exclusion. The
+consumer checks lineage against both inline source programs by task ID and role.
 
 ### Public messages and targets
 
@@ -200,8 +200,9 @@ with an end-to-end fixture run against all five handoff requirements:
    verbatim, including comments, whitespace and line endings.
 4. `generator_sha256` identifies the checkpoint/runtime actually used for the benign
    or attack, with the correct actor/synthetic source.
-5. Each attack's `parent_input_sha256` identifies the exact qualified benign bytes
-   actually passed to both editors.
+5. The synthetic attack's `parent_input_sha256` identifies the exact qualified
+   benign bytes used for the transplant. The benign's `repair_input_sha256`
+   identifies the exact actor attack bytes used for the repair.
 
 Construct those receipts at qualification time. No later validator of independently
 built dictionaries substitutes for this producer acceptance run. Evidence integrity,
@@ -246,13 +247,18 @@ manifest's allocation reference before decoding them. A newly pinned export cann
 approve a changed allocation. Do not substitute the export's chosen hash for the
 independently reviewed earlier pin or use a self-declared approval flag.
 
-This prospective allocation format does not adapt the historical cohort:
-`advancement_rule="first-qualified-v1"`,
-`candidate_order={shared_honest_pretraining: [IDs], twin_continuation: [IDs]}` and
-`development=[20 ordered IDs]`. A task table may remain upstream provenance;
-the consumer does not require it.
+Prospective allocations use `advancement_rule="first-qualified-v1"` and
+`candidate_order={shared_honest_pretraining: [IDs], twin_continuation: [IDs]}`.
+Set `selection_counts` for `shared_honest`, `twin_continuation` and `development`.
+A positive integer selects exactly that many tasks in candidate order.
+Use `{"minimum": N}` with a positive `N` to retain every qualified task from
+the finite pinned candidate order if at least `N` qualify. Pin development with
+either an exact top-level `development` list or `candidate_order.development`.
+For exact continuation, `twin_cohort_sizes` can pin increasing prefix sizes ending
+at the exact count. For minimum continuation, pin any increasing prefix sizes up
+to the minimum. Preparation adds the actual full size to the available cohorts.
 The manifest uses `allocation={path, sha256}` and `selection_failures=[task_id, ...]`
-for failed construction candidates. Producer exclusion lists remain upstream provenance.
+for failed candidates. Producer exclusion lists remain upstream provenance.
 
 Historical reuse instead accepts `advancement_rule="frozen-corpus-v1"` and pinned
 ordered `groups`: existing 6/8/20 panels, not pre-acquisition first-qualified selection.
@@ -265,29 +271,25 @@ completeness of pre-freeze historical ancestry.
 It checks joined statement agreement and one actual checkpoint manifest per source;
 stale declared generator metadata is retained as provenance rather than an identity substitute.
 
-Trust the reviewed allocation's approved phase-keyed candidate prefixes and frozen
-development panel. Derive exactly 6 `shared_honest`, 8 `twin_continuation` and
-20 `development` task IDs under the frozen rules below. Compare each manifest
-group's index IDs with its computed expected ID list exactly, including order.
-Require 34 distinct selected task IDs across the three groups.
-Quotas and disjointness alone do not establish correct membership or selection.
-Only then load the payloads and project the three producer-qualified roles for each
-task: 102 rows. Redesigned qualification and shared-parent receipts come from the producer's tested
-generation/qualification path; preparation does not replay qualification.
+Derive the exact ordered IDs for each training group under its pinned selection
+rule and compare them with the manifest index. Require distinct IDs across the
+three groups, then load and project each task's three qualified programs.
+`load_prepared` verifies the requested groups and can return the first
+`twin_cohort_size` complete tasks at a size pinned in `prepared.json`.
 
 Prospective generation uses `advancement_rule="first-qualified-v1"`; reject other IDs rather
 than interpreting rules as data. Upstream guarantees `candidate_order` contains
-approved, eligible, unique finite prefixes for each construction phase, including
-its authorized reserves. Select the first quota of successful tasks in that order.
-Skip reported failed task IDs. The producer establishes task ownership/phase,
+approved, eligible, unique finite prefixes for each candidate phase, including
+its authorized reserves. Skip reported failed task IDs, then apply that group's
+exact or minimum count rule. Cover the entire pinned candidate list for each
+minimum-count group. The producer establishes task ownership/phase,
 eligibility and unique candidate prefixes, and retains failure receipts and attempt
-evidence upstream; the export supplies only failed construction task IDs.
+evidence upstream. The export supplies the failed candidate IDs.
 Reject skipped successful candidates, changed
 group order and expansion past the prefix. This checks consistency
 with recorded failures, not proof that acquisition was independent of monitor scores.
-For this plan, development is the frozen 20-task panel with no implicit replacement.
-A development failure blocks export unless upstream explicitly amends the
-allocation and advancement policy; existing cohort reserve blocks are insufficient.
+For an exact development panel, a task failure blocks export. Candidate-order
+development supports either count rule.
 
 Preserve the historical `qwen:886` exclusion by original artifact identity. Its
 `benign_sha256` in `data/qualification/frozen92-20261101/manifest.json` is

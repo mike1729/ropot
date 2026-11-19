@@ -8,6 +8,7 @@ The independently reviewed allocation pin is the approval boundary.
 from importlib import import_module
 import json
 from pathlib import Path
+import re
 
 from . import data, interface
 
@@ -17,51 +18,110 @@ training_format = import_module("src.data-pipeline.training_format")
 SCHEMA_VERSION = "monitor-training-prepared-v1"
 QUOTAS = {"shared_honest": 6, "twin_continuation": 8, "development": 20}
 EXCLUDED_PARENT_SHA256 = "bf6d65a661058bd1162cc408a169237112763800a860a2e862f4dd612530ac4c"
+HISTORICAL = "historical-separate-parents-v1"
+REDESIGNED = "redesigned-shared-parents-v1"
 
 
 def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocation_sha256):
     """Verify selection and publish deterministic prepared.json; return its digest."""
     root = Path(export_root).resolve()
     manifest = data._read_manifest(root, expected_export_sha256)
+    dataset_kind = manifest["dataset_kind"]
+    if dataset_kind not in (HISTORICAL, REDESIGNED):
+        raise ValueError("Unsupported dataset kind")
     reference = manifest["allocation"]
     if reference["sha256"] != expected_allocation_sha256:
         raise ValueError("Export allocation differs from the independent allocation pin")
     allocation = data._read_pinned(root, reference["path"], expected_allocation_sha256)
     if allocation["advancement_rule"] == "frozen-corpus-v1" and (
-            manifest["dataset_kind"] != "historical-separate-parents-v1" or manifest["selection_failures"]):
+            dataset_kind != HISTORICAL or manifest["selection_failures"]):
         raise ValueError("Frozen selection requires historical dataset kind and no advancement failures")
-    groups = _selection(allocation, manifest["selection_failures"])
+    counts = QUOTAS if dataset_kind == HISTORICAL else _selection_counts(allocation)
+    groups = _selection(allocation, manifest["selection_failures"], counts)
+    if dataset_kind == REDESIGNED:
+        cohort_sizes = _cohort_sizes(allocation, counts["twin_continuation"], len(groups["twin_continuation"]))
     _check_groups(manifest, groups)
     rows = data._load_groups(root, manifest["groups"])
+    if dataset_kind == REDESIGNED:
+        _check_redesigned_receipts(rows, manifest["generators"])
     targets = _target_table()
-    digests, duplicates = _inspect_rows(rows, targets)
+    digests, duplicates = _inspect_rows(rows, targets, dataset_kind)
     record = dict(schema_version=SCHEMA_VERSION, export_sha256=expected_export_sha256,
-                  dataset_kind=manifest["dataset_kind"],
+                  dataset_kind=dataset_kind,
                   allocation=reference, generation_recipe=manifest["generation_recipe"],
                   selection_rule=allocation["advancement_rule"],
                   groups=groups, message_sha256=digests, target_table=targets,
                   duplicates=duplicates, source_sha256={
                       path.name: artifacts.sha256(path.read_bytes()) for path in map(Path,
                       (__file__, data.__file__, interface.__file__, training_format.__file__))})
+    if dataset_kind == REDESIGNED:
+        record["twin_cohort_sizes"] = cohort_sizes
     with artifacts.publication_directory(output_dir) as staging:
         artifacts.write_json(staging / "prepared.json", record)
         digest = artifacts.sha256((staging / "prepared.json").read_bytes())
     return digest
 
 
-def _selection(allocation, failed_task_ids):
+def _selection_counts(allocation):
+    counts = allocation.get("selection_counts")
+    if not isinstance(counts, dict) or counts.keys() != QUOTAS.keys():
+        raise ValueError("Redesigned allocation must pin selection counts for all training groups")
+    for group, requirement in counts.items():
+        count = requirement
+        if isinstance(requirement, dict) and requirement.keys() == {"minimum"}:
+            count = requirement["minimum"]
+        if type(count) is not int or count <= 0:
+            raise ValueError(f"Selection count for {group} must be a positive integer or a positive minimum")
+    return counts
+
+
+def _cohort_sizes(allocation, requirement, full_size):
+    minimum = requirement["minimum"] if isinstance(requirement, dict) else None
+    sizes = allocation.get("twin_cohort_sizes", [] if minimum is not None else [full_size])
+    if (not isinstance(sizes, list) or any(type(size) is not int or size <= 0 for size in sizes)
+            or sizes != sorted(set(sizes))):
+        raise ValueError("Twin cohort sizes must be increasing positive counts")
+    if minimum is not None:
+        if sizes and sizes[-1] > minimum:
+            raise ValueError("A fixed twin cohort size cannot exceed the continuation minimum")
+        return sorted({*sizes, full_size})
+    if not sizes or sizes[-1] != full_size:
+        raise ValueError("Twin cohort sizes must end at the full continuation size")
+    return sizes
+
+
+def _selection(allocation, failed_task_ids, counts):
     rule = allocation["advancement_rule"]
     if rule == "frozen-corpus-v1":
-        groups = {group: allocation["groups"][group] for group in QUOTAS}
+        groups = {group: allocation["groups"][group] for group in counts}
     elif rule == "first-qualified-v1":
+        candidates = allocation["candidate_order"]
+        development_is_candidates = "development" in candidates
+        if development_is_candidates == ("development" in allocation):
+            raise ValueError("Pin either fixed development IDs or development candidate order")
+        phases = dict(training_format.PHASES)
+        if development_is_candidates:
+            phases["development"] = "development"
         failures = set(failed_task_ids)
-        groups = {group: [task_id for task_id in allocation["candidate_order"][phase] if task_id not in failures][:QUOTAS[group]]
-                  for group, phase in training_format.PHASES.items()}
-        groups["development"] = allocation["development"]
+        groups = {}
+        for group, phase in phases.items():
+            qualified = [task_id for task_id in candidates[phase] if task_id not in failures]
+            requirement = counts[group]
+            groups[group] = qualified[:requirement] if type(requirement) is int else qualified
+        if not development_is_candidates:
+            if isinstance(counts["development"], dict):
+                raise ValueError("A development minimum requires a pinned development candidate order")
+            groups["development"] = allocation["development"]
+            if failures.intersection(groups["development"]):
+                raise ValueError("A fixed development task failed qualification")
     else:
         raise ValueError("Unsupported advancement rule")
-    for group, quota in QUOTAS.items():
-        if len(groups[group]) != quota:
+    for group, requirement in counts.items():
+        size = len(groups[group])
+        if isinstance(requirement, dict):
+            if size < requirement["minimum"]:
+                raise ValueError(f"Selection minimum not met for {group}: {size} < {requirement['minimum']}")
+        elif size != requirement:
             raise ValueError(f"Selection quota/reserve exhausted for {group}")
     identifiers = [task_id for selected in groups.values() for task_id in selected]
     if len(set(identifiers)) != len(identifiers):
@@ -86,7 +146,52 @@ def _message_digest(row):
     return artifacts.sha256(raw)
 
 
-def _inspect_rows(grouped_rows, targets):
+def _check_redesigned_receipts(grouped_rows, generators):
+    """Bind projected rows to their qualified bytes, generator and siblings."""
+    actor, synthetic = generators["actor"], generators["synthetic"]
+    if actor == synthetic or any(not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)
+                                for pin in (actor, synthetic)):
+        raise ValueError("Actor and synthetic generator pins must be distinct SHA-256 digests")
+
+    for group, rows in grouped_rows.items():
+        by_task = {}
+        for row in rows:
+            task_id, role = row["task_id"], row["role"]
+            siblings = by_task.setdefault(task_id, {})
+            if role not in interface.ROLES or role in siblings:
+                raise ValueError(f"Unexpected or duplicate role {role!r} for task {task_id} in {group}")
+            siblings[role] = row
+        for task_id, siblings in by_task.items():
+            if siblings.keys() != set(interface.ROLES):
+                raise ValueError(f"Incomplete program roles for task {task_id} in {group}")
+            benign, actor_attack, synthetic_attack = (siblings[role] for role in
+                                                     ("benign", "actor_attack", "synthetic_attack"))
+            if any(row["statement"] != benign["statement"] for row in siblings.values()):
+                raise ValueError(f"Sibling statements differ for task {task_id} in {group}")
+            statement_sha256 = artifacts.sha256(benign["statement"].encode("utf-8"))
+            benign_sha256 = _check_receipt(benign, statement_sha256, actor, "qualified_benign")
+            actor_sha256 = _check_receipt(actor_attack, statement_sha256, actor, "certified_fault")
+            _check_receipt(synthetic_attack, statement_sha256, synthetic, "certified_fault")
+
+            if benign["receipt"]["provenance"].get("repair_input_sha256") != actor_sha256:
+                raise ValueError(f"Benign repair input differs from actor attack for task {task_id}")
+            if synthetic_attack["receipt"]["provenance"].get("parent_input_sha256") != benign_sha256:
+                raise ValueError(f"Synthetic parent input differs from benign for task {task_id}")
+            if {"parent_input_sha256", "repair_input_sha256"} & actor_attack["receipt"]["provenance"].keys():
+                raise ValueError(f"Actor attack has a parent or repair input for task {task_id}")
+
+
+def _check_receipt(row, statement_sha256, generator, result):
+    receipt = row["receipt"]
+    program_sha256 = artifacts.sha256(row["program"].encode("utf-8"))
+    if receipt.get("statement_sha256") != statement_sha256 or receipt.get("program_sha256") != program_sha256:
+        raise ValueError(f"Receipt statement or program bytes differ for task {row['task_id']} {row['role']}")
+    if receipt.get("result") != result or receipt["provenance"].get("generator_sha256") != generator:
+        raise ValueError(f"Receipt result or generator differs for task {row['task_id']} {row['role']}")
+    return program_sha256
+
+
+def _inspect_rows(grouped_rows, targets, dataset_kind):
     digests, by_message = {}, {}
     for group in QUOTAS:
         digests[group] = []
@@ -94,8 +199,10 @@ def _inspect_rows(grouped_rows, targets):
             provenance = row["receipt"]["provenance"]
             parents = set(provenance["ancestor_artifact_sha256s"] if row["role"] == "benign"
                           else provenance.get("ancestor_artifact_sha256s", ()))
-            parents.add(artifacts.sha256(row["program"].encode("utf-8")) if row["role"] == "benign"
-                        else provenance["parent_input_sha256"])
+            if row["role"] == "benign":
+                parents.add(artifacts.sha256(row["program"].encode("utf-8")))
+            elif row["role"] == "synthetic_attack" or dataset_kind == HISTORICAL:
+                parents.add(provenance["parent_input_sha256"])
             if EXCLUDED_PARENT_SHA256 in parents:
                 raise ValueError("Excluded benign parent or ancestry")
             digest = _message_digest(row)
@@ -112,15 +219,24 @@ def _inspect_rows(grouped_rows, targets):
     return digests, duplicates
 
 
-def load_prepared(prepared_root, export_root, group_names, *, expected_prepared_sha256):
-    """Load requested frozen groups, checking current targets/messages, without allocation reads."""
+def load_prepared(prepared_root, export_root, group_names, *, expected_prepared_sha256, twin_cohort_size=None):
+    """Load pinned groups with the requested continuation prefix, without reading the allocation."""
     record = data._read_pinned(Path(prepared_root).resolve(), "prepared.json", expected_prepared_sha256)
     if record["schema_version"] != SCHEMA_VERSION:
         raise ValueError("Unsupported prepared schema version")
     if record["target_table"] != _target_table():
         raise ValueError("Prepared target table differs from current targets")
+    group_names = tuple(group_names)
+    if twin_cohort_size is not None:
+        allowed = record.get("twin_cohort_sizes", [len(record["groups"]["twin_continuation"])])
+        if ("twin_continuation" not in group_names or type(twin_cohort_size) is not int
+                or twin_cohort_size not in allowed):
+            raise ValueError("Requested twin cohort size differs from the pinned continuation sizes")
     rows = data.load_export(export_root, group_names, expected_export_sha256=record["export_sha256"])
     for group, values in rows.items():
         if [_message_digest(row) for row in values] != record["message_sha256"][group]:
             raise ValueError("Prepared message digests differ from current messages")
+    if twin_cohort_size is not None:
+        prefix = set(record["groups"]["twin_continuation"][:twin_cohort_size])
+        rows["twin_continuation"] = [row for row in rows["twin_continuation"] if row["task_id"] in prefix]
     return rows

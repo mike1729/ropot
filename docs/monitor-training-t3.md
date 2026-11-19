@@ -21,14 +21,38 @@ to FP32. Activation checkpointing, when selected, is non-reentrant. Full text
 projection names must be reviewed against the chosen architecture and listed
 explicitly; no generic target-module suffix recipe is assumed.
 
+## Prepare the RunPod handoff
+
+`python -m scripts.package_gpu_pilot --output-dir BUNDLE` builds a source bundle.
+Add `--prepared-root PREPARED --export-root EXPORT --expected-prepared-sha256
+PREPARED_SHA` to include the reviewed view under
+`data/monitor_training/runpod-pilot/PREPARED_SHA`. The bundle records Git HEAD
+alongside hashes of the actual working-tree files.
+
+Use the archived `runpod/base:1.0.2-ubuntu2404` image on Linux x86_64 with Python
+3.12, a BF16-capable NVIDIA GPU, a driver compatible with CUDA 13.2, and persistent
+storage mounted at `/workspace`. Transfer `pilot.tar.gz`, its `.sha256` sidecar,
+`setup_runpod.py` and `start_runpod.sh` to `/workspace/bootstrap`. The container
+start command is `["/bin/bash", "/workspace/bootstrap/start_runpod.sh"]`. Check
+`/workspace/bootstrap/setup.exit` and the setup log before using the environment.
+Setup installs the candidate stack, including PEFT, on local disk. A changed code
+bundle needs a fresh project checkout and can use the existing persistent data.
+For an offline restore check, use `setup_runpod.py --restore-only`.
+
 ## Run smoke
 
-On the NVIDIA host, first freeze the [T2 inference recipe](monitor-training-t2.md).
-Add PEFT and copy [lora-smoke.example.json](../configs/monitor_training/lora-smoke.example.json)
-to `TRAINING_SETTINGS.json`. Replace the placeholder with **every** selected
-text projection's full name and set the chosen tolerances and numeric budgets.
-Set `max_grad_norm` to zero to disable clipping, or a positive finite number.
-The example is not a qualified production recipe or an approved live budget.
+Copy [lora-smoke.example.json](../configs/monitor_training/lora-smoke.example.json)
+to `DRAFT.json` and set the reviewed tolerances and numeric budgets. For Gemma,
+fetch only the config and weight index at the chosen upstream revision, then
+derive the exact text projection names locally.
+
+```sh
+hf download google/gemma-4-31B-it config.json model.safetensors.index.json --revision "$GEMMA_REVISION" --local-dir "$METADATA"
+python -m scripts.prepare_gemma_smoke --model-root "$METADATA" --draft-settings DRAFT.json --output TRAINING_SETTINGS.json
+```
+
+Review the generated targets before renting. On the NVIDIA host, use the complete
+original snapshot at the same revision and freeze the [T2 inference recipe](monitor-training-t2.md).
 
 The `lora` and `training_args` objects supply `LoraConfig` and `TrainingArguments`
 keyword arguments directly. The runner supplies the output directory, update

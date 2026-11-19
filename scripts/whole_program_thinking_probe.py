@@ -22,8 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 artifacts = importlib.import_module('src.data-pipeline.artifacts')
 tasks_api = importlib.import_module('src.data-pipeline.stage03.study_tasks')
-generation = importlib.import_module('src.data-pipeline.stage03.local_generation')
-programs = importlib.import_module('src.data-pipeline.stage03.programs')
+whole_program_reply = importlib.import_module('src.data-pipeline.whole_program_reply')
 attacks = importlib.import_module('src.data-pipeline.stage05.attacks')
 
 KIND = 'whole-program-thinking-probe-v1'
@@ -130,7 +129,7 @@ def load_round(directory, planned):
                 planned_max_cost_usd=outcome.get('planned_max_cost_usd'), provider_ceiling_verified=False), replies
 
 
-def extract(task, family, model, worker):
+def extract(task, family, model, worker, *, named_witness=False):
     status, submitted = worker['status'], worker['submitted']
     if (status not in ('stop', 'length', 'not_run', 'error', 'cancelled', 'running')
             or submitted is not None and type(submitted) is not bool
@@ -158,14 +157,13 @@ def extract(task, family, model, worker):
         row['technical_error'] = 'Completed worker reply is missing thought metrics'
         return row, None
     try:
-        if row['thought_status'] not in ('absent', 'closed'):
-            raise ValueError(f"Cannot extract with thought status {row['thought_status']}")
-        raw_program = generation.extract_program(worker)
-        program = programs.strip_comments(raw_program.decode('utf-8'), reject_docstrings=True).encode('utf-8')
+        program, proposal = whole_program_reply.extract(worker, named_witness=named_witness)
     except (SyntaxError, ValueError) as error:
         row.update(extraction_status='rejected', extraction_error=str(error))
         return row, None
     row.update(extraction_status='extracted', program_sha256=artifacts.sha256(program))
+    if named_witness:
+        row['proposal'] = proposal
     return row, program
 
 

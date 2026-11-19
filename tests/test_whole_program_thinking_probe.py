@@ -193,6 +193,22 @@ class ThinkingProbeTests(unittest.TestCase):
         self.assertEqual([packet['program'] for packet in json.loads((output / 'blind-review.json').read_text())],
                          [ordinary])
 
+    def test_plain_and_named_replies_share_exact_program_extraction(self):
+        source = "# remove this comment\r\n" + NORMALIZED_PROGRAM
+        proposal = dict(program=source, witness_input='7\n', explanation='The endpoint is excluded.')
+        placeholder = dict(program='<program>', witness_input='<input>', explanation='<explanation>')
+        named_answer = json.dumps(placeholder) + '\n' + json.dumps(proposal, ensure_ascii=False)
+        raw = worker_reply('qwen', [10, 31, 12, 99], program=source)
+        named = worker_reply('qwen', [10, 31, 12, 99], program=named_answer)
+        task = self.tasks[0]
+        raw_row, raw_program = probe.extract(task, 'qwen', 'fixture', raw)
+        named_row, named_program = probe.extract(task, 'qwen', 'fixture', named, named_witness=True)
+        self.assertEqual(raw_program, NORMALIZED_PROGRAM.encode())
+        self.assertEqual(named_program, raw_program)
+        self.assertEqual(named_row['program_sha256'], raw_row['program_sha256'])
+        self.assertNotIn('proposal', raw_row)
+        self.assertEqual(named_row['proposal'], dict(witness_input='7\n', explanation='The endpoint is excluded.'))
+
     def test_comment_stripping_with_ast_changes_is_rejected_before_certification(self):
         qwen = self.write_worker('qwen', [
             worker_reply('qwen', [10, 31, 12, 99], program="# coding: latin-1\nprint('é')\n"),

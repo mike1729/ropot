@@ -1,0 +1,110 @@
+from copy import deepcopy
+from importlib import import_module
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest import mock
+
+from scripts import whole_program_verifier as journal
+from tests.test_verification import native, task, v
+
+
+qualification = import_module('src.data-pipeline.whole_program_qualification')
+
+
+class VerificationJournalTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name).resolve() / 'check'
+        self.candidates = [(task(), 'a' * 64, program) for program in (b'print(input())', b'print(99)')]
+        self.log = native(self.candidates[0][0], self.candidates[0][2])
+        failed = native(self.candidates[1][0], self.candidates[1][2]).samples[0]
+        failed.id = 1
+        failed.store['cases'] = [dict(failed.store['cases'][0], stdout='99')]
+        self.log.samples.append(failed)
+        self.native_path = self.directory / 'native' / 'fixture.eval'
+        self.runner = self.enterContext(mock.patch.object(v.runner, 'run', side_effect=self._run))
+        self.reader = self.enterContext(mock.patch.object(journal, 'read_eval_log', return_value=self.log))
+
+    def _run(self, items, directory, **_):
+        self.assertEqual(directory, self.native_path.parent)
+        self.native_path.write_bytes(b'fixture native capture')
+        self.log.location = str(self.native_path)
+        return [self.log]
+
+    def test_resume_rederives_ordered_verdicts_and_evidence_with_no_execution(self):
+        initial = journal.verify(self.candidates, self.directory)
+        self.assertEqual([row['status'] for row in initial], ['passed', 'failed'])
+        self.reader.assert_not_called()
+        self.log.samples.reverse()
+        self.assertEqual(journal.verify(self.candidates, self.directory), initial)
+        self.reader.assert_called_once_with(str(self.native_path))
+        refs = journal.evidence_references(initial)
+        self.assertEqual([ref['sample_id'] for ref in refs], [0, 1])
+        self.assertEqual({ref['sha256'] for ref in refs}, {journal.artifacts.digest(self.native_path)})
+        self.runner.assert_called_once()
+
+    def test_changed_worklists_or_native_bytes_cannot_reuse_saved_checks(self):
+        journal.verify(self.candidates, self.directory)
+        changed = deepcopy(self.candidates)
+        changed[0][0]['cases'][0]['answer'] = '100'
+        for candidates in (changed, list(reversed(self.candidates))):
+            with self.assertRaisesRegex(ValueError, 'Changed verification worklist'):
+                journal.verify(candidates, self.directory)
+        self.native_path.write_bytes(b'tampered capture')
+        with self.assertRaisesRegex(ValueError, 'Changed verification log'):
+            journal.verify(self.candidates, self.directory)
+        self.reader.assert_not_called()
+        self.runner.assert_called_once()
+
+    def test_resume_checks_native_samples_instead_of_trusting_journal(self):
+        journal.verify(self.candidates, self.directory)
+        changes = self.log.samples[0].store['cases']
+        changes.pop()
+        with self.assertRaisesRegex(ValueError, 'Incomplete passing coverage'):
+            journal.verify(self.candidates, self.directory)
+        self.runner.assert_called_once()
+
+    def test_native_infrastructure_failure_stays_generic_across_resume(self):
+        self.log.status = 'error'
+        self.log.samples.clear()
+        initial = journal.verify(self.candidates, self.directory)
+        self.assertEqual([row['status'] for row in initial], ['error', 'error'])
+        self.assertEqual(initial[0]['feedback'], {'status': 'verification_error'})
+        self.assertEqual(journal.verify(self.candidates, self.directory), initial)
+        self.runner.assert_called_once()
+
+    def test_failed_native_log_raises_slot_verification_error_on_first_pass_and_resume(self):
+        self.log.status = 'error'
+        self.log.samples.clear()
+        self.native_path = self.directory / 'shown' / 'native' / 'fixture.eval'
+        view = dict(examples=[task()['cases'][0]], menu=[])
+        for _ in range(2):
+            with self.assertRaisesRegex(qualification.VerificationError, 'examples and menu'):
+                qualification.certify_fault(view, b'print(input())', {}, (b'print(0)', b'print(1)'),
+                                            journal.verify, self.directory)
+        self.runner.assert_called_once()
+        self.reader.assert_called_once_with(str(self.native_path))
+
+    def test_interrupted_directory_with_no_journal_is_never_reexecuted(self):
+        self.native_path.parent.mkdir(parents=True)
+        self.native_path.write_bytes(b'interrupted capture')
+        with self.assertRaisesRegex(qualification.VerificationError, 'need reconciliation'):
+            journal.verify(self.candidates, self.directory)
+        self.assertEqual(self.native_path.read_bytes(), b'interrupted capture')
+        self.runner.assert_not_called()
+
+    def test_sandbox_startup_failure_keeps_same_slot_error_on_resume(self):
+        self.runner.side_effect = RuntimeError('Docker startup failed')
+        reasons = []
+        for _ in range(2):
+            with self.assertRaises(qualification.VerificationError) as error:
+                journal.verify(self.candidates, self.directory)
+            reasons.append(str(error.exception))
+        self.assertEqual(*reasons)
+        self.runner.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

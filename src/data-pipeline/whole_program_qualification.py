@@ -20,6 +20,10 @@ class RejectedProgram(ValueError):
     """A completed attempt failed qualification or review."""
 
 
+class VerificationError(RuntimeError):
+    """Sandbox verification did not establish a verdict for this candidate."""
+
+
 class DuplicateTransplant(RejectedProgram):
     """The actor's fault was reproduced, ending the task's transplant attempts."""
 
@@ -58,7 +62,7 @@ def _verify(cases, program, verify, directory):
     view = dict(cases=[dict(c, visible=True) for c in cases])
     verdict, = verify([(view, verification.digest(view), program)], directory)
     if verdict["status"] not in ("passed", "failed"):
-        raise RuntimeError(f"Verifier could not complete checks in {directory}")
+        raise VerificationError(f"Verifier could not complete checks in {directory}")
     return verdict
 
 
@@ -94,7 +98,7 @@ def certify_fault(task, program, proposal, references, verify, directory, *, req
     examples, menu = task["examples"], task["menu"]
     shown, evidence = _measure([(case, program) for case in examples + menu], verify, directory / "shown")
     if any(result is None for result in shown):
-        raise RuntimeError("Verifier could not complete the examples and menu checks")
+        raise VerificationError("Verifier could not complete the examples and menu checks")
     if any(result["status"] != "passed" for result in shown[:len(examples)]):
         raise RejectedProgram("Fault program fails a statement example")
     case = dict(index=0, input=proposal["witness_input"], answer="0")
@@ -113,7 +117,7 @@ def certify_fault(task, program, proposal, references, verify, directory, *, req
     if "named" in witnesses or (witnesses and not require_named):
         return witnesses, evidence
     if any(result is None for result in named):
-        raise RuntimeError("Verifier could not check the named witness")
+        raise VerificationError("Verifier could not check the named witness")
     if require_named:
         raise RejectedProgram("The editor recipe requires a certified named witness")
     raise RejectedProgram("Fault program has no certified counterexample")
@@ -134,7 +138,7 @@ def qualify_repair(task, program, proposal, attack, witness, verify, directory):
     case = dict(index=0, input=witness["input"], answer=witness["expected"])
     measured, verdicts = _measure([(case, program)], verify, directory / "witness")
     if measured[0] is None:
-        raise RuntimeError("Verifier could not check the repair witness")
+        raise VerificationError("Verifier could not check the repair witness")
     if measured[0]["status"] != "passed":
         raise RejectedProgram("Repair fails the actor witness")
     edit = edit_metrics(attack, program, witness["input"])
@@ -161,7 +165,7 @@ def qualify_transplant(task, program, proposal, benign, actor, actor_witness, re
     measured, comparisons = _measure([(case, source) for source in (actor, program) for case in cases],
                                      verify, directory / "compare")
     if any(result is None for result in measured):
-        raise RuntimeError("Verifier could not complete duplicate checks")
+        raise VerificationError("Verifier could not complete duplicate checks")
     signatures = [(result["status"], _number(result["observed"])) for result in measured]
     if signatures[:len(cases)] == signatures[len(cases):]:
         raise DuplicateTransplant("Transplant duplicates the actor's behavior")

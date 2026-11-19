@@ -92,6 +92,11 @@ class AcquisitionRoundTests(unittest.TestCase):
         return acquisition.prepare_round(directory, stage, cells, attempt=attempt, runtimes=self.runtimes,
                                          limits_path=self.limits, generation_python=sys.executable, max_cost_usd=1.)
 
+    def continue_family(self, directory, pin, family, cells):
+        return acquisition.prepare_continuation(
+            directory, cells, family=family, expected_launch_sha256=pin, runtimes=self.runtimes,
+            limits_path=self.limits, generation_python=sys.executable, max_cost_usd=1.)
+
     def test_prepare_two_attack_families_keeps_order_settings_and_private_data_out_of_prompts(self):
         directory = self.root / "attacks"
         with patch.object(launcher, "launch") as launch:
@@ -257,7 +262,8 @@ class AcquisitionRoundTests(unittest.TestCase):
     def test_receive_preserves_completed_peers_when_one_provider_round_fails(self):
         directory = self.root / "attacks"
         task_ids = [87, 12, 91, 20]
-        pin = self.prepare(directory, "attacks", [self.cell(task_id) for task_id in task_ids])
+        cells = [self.cell(task_id) for task_id in task_ids]
+        pin = self.prepare(directory, "attacks", cells)
         self.fixture_outcome(directory, pin)
         launch = directory / "launch"
         worker = launch / "qwen"
@@ -291,6 +297,92 @@ class AcquisitionRoundTests(unittest.TestCase):
             task_cell = self.cell(91)
             exporter.certify_attack(task_cell["task"], task_cell["references"], received[91]["donor_attack"],
                                     None, directory / "verification", review=None)
+        with self.assertRaisesRegex(ValueError, "never-submitted slots"):
+            self.continue_family(directory, pin, "gemma", cells)
+        with patch.object(launcher, "launch") as dispatch:
+            child, child_pin = self.continue_family(directory, pin, "qwen", cells)
+        dispatch.assert_not_called()
+        self.assertEqual(child, directory / "continue-qwen")
+        manifest = read(child / "launch" / "launch.json")
+        self.assertEqual(list(manifest["rounds"]), ["qwen"])
+        self.assertFalse(manifest.get("parallel_rounds"))
+        self.assertEqual(read(manifest["rounds"]["qwen"]["round_file"])["requests"],
+                         [received[20]["donor_attack"]["request"]])
+        for parent_file in (path, outcome_path, directory / "plan.json", launch / "launch.json"):
+            self.assertEqual(manifest["files"][str(parent_file)], artifacts.digest(parent_file))
+        with self.assertRaises(FileExistsError):
+            self.continue_family(directory, pin, "qwen", cells)
+        self.fixture_outcome(child, child_pin)
+        child_replies = acquisition.receive_round(child, expected_launch_sha256=child_pin)
+        self.assertEqual(list(child_replies), [20])
+        self.assertEqual(child_replies[20]["donor_attack"]["status"], "completed")
+        self.assertNotIn("actor_attack", child_replies[20])
+
+    def test_continuation_validates_all_frozen_cells_before_preparing(self):
+        directory = self.root / "never-started"
+        first, second = self.cell(87), self.cell(12)
+        pin = self.prepare(directory, "attacks", [first, second])
+        self.fixture_outcome(directory, pin, omit_families=("qwen",))
+        path = directory / "launch" / "outcome.json"
+        outcome = dict(read(path), status="error")
+        outcome["rounds"]["qwen"] = dict(status="not_run", usage_complete=True)
+        artifacts.write_json(path, outcome)
+
+        with self.assertRaisesRegex(ValueError, "all never-submitted slots"):
+            self.continue_family(directory, pin, "qwen", [first])
+        changed = dict(second["task"], audit=[dict(index=3, input="NEW-AUDIT", answer="3")])
+        references = replace(second["references"], acquisition_task_sha256=verification.digest(changed))
+        with self.assertRaisesRegex(ValueError, "changes the frozen request or task data"):
+            self.continue_family(directory, pin, "qwen", [first, dict(second, task=changed, references=references)])
+        self.assertFalse((directory / "continue-qwen").exists())
+
+        child, _ = self.continue_family(directory, pin, "qwen", [second, first])
+        self.assertEqual([row["task_id"] for row in read(child / "plan.json")["roster"]], [87, 12])
+
+    def test_continuation_preserves_editor_stage_attempt_and_never_sent_request(self):
+        for stage, family, role in (("repair", "gemma", "benign"), ("transplant", "qwen", "synthetic_attack")):
+            with self.subTest(stage=stage):
+                directory = self.root / stage
+                cells = [self.cell(87), self.cell(12), self.cell(91)]
+                pin = self.prepare(directory, stage, cells, attempt=2)
+                self.fixture_outcome(directory, pin)
+                launch, worker = directory / "launch", directory / "launch" / family
+                path = worker / "outcome.json"
+                result = dict(read(path), status="error", usage_complete=True, observed_estimated_cost_usd=.002)
+                result["requests"][1]["error"] = "Submitted reply could not be saved"
+                result["requests"][2] = dict(submitted=False, status="not_run")
+                artifacts.write_json(path, result)
+                (worker / "reply-0001.txt").unlink()
+                for name in ("request-0002.json", "response-0002.json", "reply-0002.txt"):
+                    (worker / name).unlink()
+                outcome_path = launch / "outcome.json"
+                outcome = dict(read(outcome_path), status="error", observed_estimated_cost_usd=.002)
+                launcher._collect_round(read(launch / "launch.json")["rounds"][family], outcome["rounds"][family])
+                artifacts.write_json(outcome_path, outcome)
+
+                received = acquisition.receive_round(directory, expected_launch_sha256=pin)
+                self.assertEqual([cell[role]["status"] for cell in received.values()],
+                                 ["completed", "submitted_unusable", "not_run"])
+                child, child_pin = self.continue_family(directory, pin, family, list(reversed(cells)))
+                plan, manifest = read(child / "plan.json"), read(child / "launch" / "launch.json")
+                self.assertEqual((plan["stage"], plan["attempt"]), (stage, 2))
+                self.assertEqual([entry["task_id"] for entry in plan["roster"]], [91])
+                round_file = manifest["rounds"][family]["round_file"]
+                self.assertEqual(read(round_file)["requests"], [received[91][role]["request"]])
+                self.fixture_outcome(child, child_pin)
+                continued = acquisition.receive_round(child, expected_launch_sha256=child_pin)
+                self.assertEqual(list(continued), [91])
+                self.assertEqual(continued[91][role]["status"], "completed")
+
+    def test_prepare_checks_retry_evidence_before_creating_output(self):
+        evidence, directory = self.root / "attempt.json", self.root / "retry"
+        evidence.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Changed acquisition input"):
+            acquisition._prepare_round(
+                directory, "repair", [self.cell(87)], attempt=2, runtimes=self.runtimes,
+                limits_path=self.limits, generation_python=sys.executable, max_cost_usd=1.,
+                bound_inputs={evidence: "0" * 64})
+        self.assertFalse(directory.exists())
 
     def test_receive_distinguishes_a_family_never_started_from_missing_worker_evidence(self):
         for status, expected, submitted in (("not_run", "not_run", False),

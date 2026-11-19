@@ -62,10 +62,19 @@ def _messages(stage, cell, task, task_sha):
 
 def prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, generation_python, max_cost_usd):
     """Freeze ordered cells and run offline tokenizer/cost preflight before launch."""
+    return _prepare_round(directory, stage, cells, attempt=attempt, runtimes=runtimes, limits_path=limits_path,
+                          generation_python=generation_python, max_cost_usd=max_cost_usd)
+
+
+def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, generation_python, max_cost_usd,
+                   bound_inputs=None, continuation=None):
     if stage not in ROLES or type(attempt) is not int or not 1 <= attempt <= ATTEMPTS[stage]:
         raise ValueError('Invalid acquisition stage or attempt number')
     directory = Path(directory).resolve()
     families = ROLES[stage]
+    if continuation:
+        continuation_family, slots = continuation
+        families = {continuation_family: families[continuation_family]}
     limits_path = Path(limits_path).resolve(strict=True)
     reviewed_limits = _read(limits_path, LIMITS_SHA256)
     runtime_paths = {family: Path(runtimes[family]).resolve(strict=True) for family in families}
@@ -91,6 +100,9 @@ def prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, ge
             request = dict(messages=messages, seed=seed, temperature=1.0, top_p=.95, top_k=20, enable_thinking=True)
             if family == 'qwen':
                 request['reasoning_effort'] = 'medium'
+            if continuation and (slots[task_id]['task_sha256'] != task_sha
+                                 or slots[task_id]['request'] != dict(request, max_tokens=MAX_TOKENS)):
+                raise ValueError(f'Continuation changes the frozen request or task data for task {task_id}')
             round_spec['requests'].append(request)
     if not roster:
         raise ValueError('Cannot prepare an empty acquisition round')
@@ -98,8 +110,14 @@ def prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, ge
               **{str(path): RUNTIME_PINS[family] for family, path in runtime_paths.items()}}
     for path in (Path(__file__), Path(prompts.__file__)):
         inputs[str(path.resolve())] = artifacts.digest(path)
+    for path, pin in (bound_inputs or {}).items():
+        path = Path(path).resolve(strict=True)
+        if inputs.setdefault(str(path), pin) != pin or artifacts.digest(path) != pin:
+            raise ValueError(f'Changed acquisition input: {path}')
     plan = dict(stage=stage, attempt=attempt, roster=roster, rounds=rounds, inputs=inputs,
                 runtimes={family: str(path) for family, path in runtime_paths.items()})
+    if continuation:
+        plan['continuation_family'] = continuation_family
     directory.mkdir(parents=True, exist_ok=False)
     plan_path, limits_view = directory / 'plan.json', directory / 'limits.json'
     artifacts.write_json(plan_path, plan)
@@ -110,6 +128,41 @@ def prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, ge
                      max_tokens=dict.fromkeys(families, MAX_TOKENS), max_cost_usd=max_cost_usd,
                      limits_path=limits_view, parallel_rounds=len(families) > 1)
     return artifacts.digest(launch / 'launch.json')
+
+
+def prepare_continuation(previous, cells, *, family, expected_launch_sha256, runtimes, limits_path,
+                         generation_python, max_cost_usd):
+    """Prepare one model's proven never-submitted slots without consuming a new attempt."""
+    previous = Path(previous).resolve(strict=True)
+    launch, plan_path = previous / 'launch', previous / 'plan.json'
+    manifest_path, outcome_path = launch / 'launch.json', launch / 'outcome.json'
+    manifest = _read(manifest_path, expected_launch_sha256)
+    plan_sha = manifest['files'][str(plan_path)]
+    plan = _read(plan_path, plan_sha)
+    stage = plan['stage']
+    if family not in manifest['rounds']:
+        raise ValueError('Continuation requires a prepared family')
+    directory = previous / f'continue-{family}'
+    if directory.exists() or directory.is_symlink():
+        raise FileExistsError(directory)
+    outcome_sha = artifacts.digest(outcome_path)
+    prior = receive_round(previous, expected_launch_sha256=expected_launch_sha256)
+    if artifacts.digest(outcome_path) != outcome_sha:
+        raise ValueError('Prior launch outcome changed during continuation preparation')
+    role = ROLES[stage][family]
+    slots = {identifier: replies[role] for identifier, replies in prior.items() if replies[role]['status'] == 'not_run'}
+    cells = list(cells)
+    available = {cell['task']['task_id']: cell for cell in cells}
+    if len(available) != len(cells) or not slots or slots.keys() - available.keys():
+        raise ValueError('Require distinct inputs covering all never-submitted slots in the requested family')
+    pins = {str(manifest_path): expected_launch_sha256, str(plan_path): plan_sha, str(outcome_path): outcome_sha}
+    for slot in slots.values():
+        evidence = slot['generation_evidence']
+        pins[evidence['path']] = evidence['sha256']
+    digest = _prepare_round(directory, stage, [available[i] for i in slots], attempt=plan['attempt'], runtimes=runtimes,
+                            limits_path=limits_path, generation_python=generation_python, max_cost_usd=max_cost_usd,
+                            bound_inputs=pins, continuation=(family, slots))
+    return directory, digest
 
 
 def check_worker_capture(worker, index, reply, payload_sha256):
@@ -142,6 +195,11 @@ def receive_round(directory, *, expected_launch_sha256):
         raise RuntimeError(f'Acquisition launch requires reconciliation: {launch}')
     plan = _read(plan_path, manifest['files'][str(plan_path)])
     roles = ROLES[plan['stage']]
+    if 'continuation_family' in plan:
+        family = plan['continuation_family']
+        if family not in roles:
+            raise ValueError('Invalid continuation family')
+        roles = {family: roles[family]}
     if roles.keys() != outcome['rounds'].keys() or roles.keys() != manifest['rounds'].keys():
         raise ValueError('Saved round families differ from the acquisition plan')
     roster = plan['roster']

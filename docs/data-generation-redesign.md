@@ -190,9 +190,26 @@ digest. The first-submission round runs Gemma and Qwen in parallel. The other
 stages each run one model. `receive_round` preserves valid paid replies from
 failed launches and marks each remaining task and role as never submitted,
 submission unknown, or submitted without a usable reply. Only never-submitted
-slots are eligible for a first dispatch in a later launch. Confirmation32 uses
-the same provider-capture checks. Review queues, retry orchestration and the
-independently pinned allocation remain open.
+slots are eligible for a first dispatch in a later launch. Use
+`prepare_continuation` once per affected model and predecessor round at any
+stage. It keeps the original task pins, prompts and seeds. Confirmation32 uses the same
+provider-capture checks.
+
+`scripts.process_whole_program_round.process_round` qualifies saved replies
+against the supplied task cells in their frozen order. For a review pause,
+share only `review/review-packet.json`. Save `review/decisions.json` after the
+second review and adjudication. It binds both reviews to the packet SHA-256
+and keys decisions by opaque ID. Resuming reuses pinned sandbox logs and
+records infrastructure errors per slot so peers can still reach review.
+Give the second reviewer only the packet items listed under `spot_check_ids`
+in `review/private.json`. `decisions.json` holds `reviewer`, `decisions`,
+`spot_check` and `adjudications` alongside `packet_sha256`.
+
+`prepare_retry` preflights rejected or submitted-but-unusable editor attempts
+within the three-attempt limit. Duplicates and unresolved submissions stay out
+of retries. Each launch is explicit. Before smoke, the full-run coordinator
+must enforce disjoint initial shards and canonical paths from the independently
+pinned allocation. The minimum-rule export remains open.
 
 ### 100+50 acquisition decisions pending the allocation freeze
 
@@ -220,8 +237,8 @@ independently pinned allocation remain open.
   fault to judge duplicates and the donor's fault to judge fidelity. These
   roles imply model identity under the fixed recipe. Bind each decision file
   to its packet hash. Have an independent second reviewer spot-check a
-  deterministic 10% per stage and adjudicate disagreements before using those
-  decisions for publication.
+  deterministic 10% per packet, rounded up, and adjudicate disagreements before
+  closing the attempt.
 - Use the replay's exact runtime pins to preserve generator identity. Budget
   dispatches separately, with up to $2 for a four-task smoke drawn from the
   frozen construction roster and reuse its evidence in the continuation.

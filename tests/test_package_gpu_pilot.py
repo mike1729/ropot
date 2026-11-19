@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from shutil import copytree
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -81,3 +82,57 @@ class PackageGpuPilotTests(unittest.TestCase):
             package_gpu_pilot.package(bundle, export_root=export, prepared_root=prepared,
                                       expected_prepared_sha256="0" * 64)
         self.assertFalse(bundle.exists())
+
+    def test_smoke_bundle_then_full_view_restore_together(self):
+        fixture = fixtures.MonitorTrainingPrepareTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        export, prepared, _, pin = fixture.prepare_fixture()
+        smoke_input = copytree(export, self.root / "smoke-input")
+        groups = json.loads((export / "manifest.json").read_bytes())["groups"]
+        for group in ("development", "twin_continuation"):
+            for entry in groups[group]:
+                (smoke_input / entry["path"]).unlink()
+
+        smoke = self.root / "smoke"
+        result = subprocess.run([sys.executable, "-B", "-m", "scripts.package_gpu_pilot", "--output-dir", str(smoke),
+                                 "--smoke-only", "--prepared-root", str(prepared), "--export-root", str(smoke_input),
+                                 "--expected-prepared-sha256", pin], cwd=package_gpu_pilot.ROOT, check=True,
+                                capture_output=True, text=True)
+        smoke_digest = result.stdout.strip()
+        project, persistent_data = self.root / "project", self.root / "data"
+        setup_runpod.restore(smoke / "pilot.tar.gz", project, persistent_data)
+        view = project / package_gpu_pilot.DATA / pin
+        paths = {entry["path"] for entry in groups["shared_honest"]}
+        self.assertEqual({file.relative_to(view / "export").as_posix() for file in (view / "export/tasks").iterdir()}, paths)
+        smoke_manifest = (project / ".runpod-bundles" / f"{smoke_digest}.json").read_bytes()
+        self.assertEqual(json.loads(smoke_manifest)["rows"], {"shared_honest": 18})
+        self.assertEqual((view / "prepared/prepared.json").read_bytes(), (prepared / "prepared.json").read_bytes())
+        for name in ("manifest.json", "allocation.json", "recipe.json"):
+            self.assertEqual((view / "export" / name).read_bytes(), (export / name).read_bytes())
+        self.assertEqual(prepare.load_prepared(view / "prepared", view / "export", ("shared_honest",),
+                                               expected_prepared_sha256=pin),
+                         prepare.load_prepared(prepared, export, ("shared_honest",), expected_prepared_sha256=pin))
+
+        full = self.root / "full"
+        full_digest = package_gpu_pilot.package(full, export_root=export, prepared_root=prepared,
+                                                expected_prepared_sha256=pin)
+        setup_runpod.restore(full / "pilot.tar.gz", project, persistent_data)
+        self.assertEqual((project / ".runpod-bundles" / f"{smoke_digest}.json").read_bytes(), smoke_manifest)
+        self.assertEqual((project / ".runpod-bundles" / f"{full_digest}.json").read_bytes(),
+                         (full / "manifest.json").read_bytes())
+        self.assertEqual(prepare.load_prepared(view / "prepared", view / "export", package_gpu_pilot.GROUPS,
+                                               expected_prepared_sha256=pin),
+                         prepare.load_prepared(prepared, export, package_gpu_pilot.GROUPS, expected_prepared_sha256=pin))
+
+    def test_smoke_requires_pinned_view_inputs(self):
+        smoke = self.root / "smoke"
+        inputs = dict(prepared_root=self.root / "prepared", export_root=self.root / "export",
+                      expected_prepared_sha256="0" * 64)
+        for omitted in inputs:
+            with self.subTest(omitted=omitted), self.assertRaisesRegex(ValueError, "independent preparation pin"):
+                package_gpu_pilot.package(smoke, smoke_only=True,
+                                          **{name: value for name, value in inputs.items() if name != omitted})
+        with self.assertRaisesRegex(ValueError, "independent preparation pin"):
+            package_gpu_pilot.package(smoke, smoke_only=True)
+        self.assertFalse(smoke.exists())

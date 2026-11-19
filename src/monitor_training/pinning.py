@@ -14,9 +14,9 @@ PACKAGES = ("torch", "transformers", "tokenizers", "accelerate", "bitsandbytes",
             "safetensors", "huggingface-hub", "numpy", "jinja2")
 OPTIONAL_PACKAGES = ("flash-linear-attention", "causal-conv1d", "kernels", "triton")
 SOURCES = ("interface.py", "data.py", "prepare.py", "rendering.py", "runtime.py", "pinning.py", "score.py")
-SNAPSHOT_FILES = ("config.json", "generation_config.json", "model.safetensors", "model.safetensors.index.json",
-                  "tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json", "vocab.txt",
-                  "merges.txt", "special_tokens_map.json", "added_tokens.json", "chat_template.jinja")
+TOKENIZER_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "tokenizer.model",
+                   "vocab.json", "vocab.txt", "merges.txt", "special_tokens_map.json",
+                   "added_tokens.json", "chat_template.jinja")
 
 
 def package_versions():
@@ -45,18 +45,33 @@ def safetensors_weight_map(index_path):
     return weight_map
 
 
+def _tokenizer_names(root):
+    names = set(TOKENIZER_FILES)
+    names.update(str(path.relative_to(root)) for path in root.glob("additional_chat_templates/*.jinja"))
+    return names
+
+
+def _file_hashes(root, names):
+    return {name: artifacts.digest(root / name) for name in sorted(names) if (root / name).is_file()}
+
+
+def tokenizer_hashes(tokenizer_root):
+    """Pin tokenizer inputs with the same relative keys as the frozen snapshot."""
+    root = Path(tokenizer_root)
+    return _file_hashes(root, _tokenizer_names(root))
+
+
 def snapshot_hashes(model_root):
     """Pin local safetensors and tokenizer inputs, excluding repository/cache metadata."""
     root = Path(model_root)
-    names = set(SNAPSHOT_FILES)
     index = root / "model.safetensors.index.json"
     required = set(safetensors_weight_map(index).values()) if index.is_file() else {"model.safetensors"}
     missing = sorted(name for name in required if not (root / name).is_file())
     if missing:
         raise ValueError(f"Snapshot is missing safetensors files {missing}")
-    names.update(required)
-    names.update(str(path.relative_to(root)) for path in root.glob("additional_chat_templates/*.jinja"))
-    return {name: artifacts.digest(root / name) for name in sorted(names) if (root / name).is_file()}
+    names = _tokenizer_names(root)
+    names.update(required, ("generation_config.json", "model.safetensors", index.name))
+    return _file_hashes(root, names)
 
 
 def is_gemma4_repo(repo_id):

@@ -106,6 +106,36 @@ class MonitorTrainingPinningTests(unittest.TestCase):
             (self.model / "config.json.swp").write_bytes(b"editor state")
             self.assertEqual(pinning.load_contract(output / "contract.json", digest, self.model), record)
 
+    def test_tokenizer_hashes_match_checkpoint_files_without_weights(self):
+        optional = ("tokenizer_config.json", "tokenizer.model", "vocab.json", "vocab.txt", "merges.txt",
+                    "special_tokens_map.json", "added_tokens.json", "chat_template.jinja",
+                    "additional_chat_templates/tool_use.jinja")
+        for name in (*optional, "generation_config.json"):
+            path = self.model / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"Fixture {name}")
+        _, _, record = self.freeze_fixture()
+        tokenizer_root = self.root / "tokenizer-only"
+        names = ("config.json", "tokenizer.json", *optional)
+        for name in names:
+            path = tokenizer_root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((self.model / name).read_bytes())
+        (tokenizer_root / "generation_config.json").write_text("Ignored inference settings")
+        (tokenizer_root / "model.safetensors.index.json").write_text("Unusable weight index")
+        (tokenizer_root / "additional_chat_templates/notes.txt").write_text("Ignored text file")
+        (tokenizer_root / "additional_chat_templates/directory.jinja").mkdir()
+        expected = {name: record["checkpoint"]["files"][name] for name in names}
+        self.assertEqual(pinning.tokenizer_hashes(tokenizer_root), expected)
+        self.assertEqual(pinning.tokenizer_hashes(self.model), expected)
+
+    def test_tokenizer_hashes_allow_snapshots_without_custom_templates(self):
+        (self.model / "model.safetensors").unlink()
+        files = pinning.tokenizer_hashes(self.model)
+        self.assertEqual(files, {
+            name: pinning.artifacts.sha256((self.model / name).read_bytes())
+            for name in ("config.json", "tokenizer.json")})
+
     def test_changed_or_added_runtime_files_and_indexed_shards_invalidate_the_snapshot(self):
         (self.model / "model.safetensors").unlink()
         (self.model / "model.safetensors.index.json").write_text(json.dumps(

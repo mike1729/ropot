@@ -28,6 +28,10 @@ Add `--prepared-root PREPARED --export-root EXPORT --expected-prepared-sha256
 PREPARED_SHA` to include the reviewed view under
 `data/monitor_training/runpod-pilot/PREPARED_SHA`. The bundle records Git HEAD
 alongside hashes of the actual working-tree files.
+Add `--smoke-only` with those three arguments to transfer only the shared-honest
+payloads. The audited [historical shared-honest handoff](runpod-a40-pilot-results.md#provenance)
+can supply the disposable memory, reload and resume smoke while acquisition
+runs. Base qualification and production training use the redesigned view.
 
 Use the archived `runpod/base:1.0.2-ubuntu2404` image on Linux x86_64 with Python
 3.12, a BF16-capable NVIDIA GPU, a driver compatible with CUDA 13.2, and persistent
@@ -43,16 +47,34 @@ For an offline restore check, use `setup_runpod.py --restore-only`.
 
 Copy [lora-smoke.example.json](../configs/monitor_training/lora-smoke.example.json)
 to `DRAFT.json` and set the reviewed tolerances and numeric budgets. For Gemma,
-fetch only the config and weight index at the chosen upstream revision, then
-derive the exact text projection names locally.
+fetch the config, weight index and tokenizer files at the chosen upstream revision.
+The settings generator uses the config and index to derive the exact text projection names.
 
 ```sh
-hf download google/gemma-4-31B-it config.json model.safetensors.index.json --revision "$GEMMA_REVISION" --local-dir "$METADATA"
+hf download google/gemma-4-31B-it config.json model.safetensors.index.json \
+  tokenizer.json tokenizer_config.json chat_template.jinja \
+  --revision "$GEMMA_REVISION" --local-dir "$METADATA"
 python -m scripts.prepare_gemma_smoke --model-root "$METADATA" --draft-settings DRAFT.json --output TRAINING_SETTINGS.json
 ```
 
-Review the generated targets before renting. On the NVIDIA host, use the complete
-original snapshot at the same revision and freeze the [T2 inference recipe](monitor-training-t2.md).
+Review the generated targets before renting. Create
+`INFERENCE_SETTINGS.json` using the [T2 settings format](monitor-training-t2.md#freeze-before-development)
+with the chosen revision and Gemma's terminator ID (106 for the 31B candidate).
+Preflight uses the same settings files as freeze and smoke. It checks the token
+requirement against the training token budget without GPU or weight files.
+
+```sh
+python -m src.monitor_training preflight-smoke --prepared-root PREPARED \
+  --export-root EXPORT --tokenizer-root "$METADATA" --expected-prepared-sha256 PREPARED_SHA \
+  --inference-settings INFERENCE_SETTINGS.json --settings TRAINING_SETTINGS.json > smoke-preflight.json
+```
+
+The report records the prepared view and settings hashes, effective token limits,
+and tokenizer file hashes. On the NVIDIA host, freeze the
+[T2 inference recipe](monitor-training-t2.md#freeze-before-development) with the same
+inference settings and complete original snapshot. Compare the tokenizer hashes
+with the corresponding entries in the frozen contract's `checkpoint.files`.
+A change to the stress token ceiling requires a fresh inference contract and smoke attempt.
 
 The `lora` and `training_args` objects supply `LoraConfig` and `TrainingArguments`
 keyword arguments directly. The runner supplies the output directory, update

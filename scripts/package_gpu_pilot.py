@@ -21,16 +21,16 @@ FILES = (
 artifacts = pinning.artifacts
 
 
-def _pilot_files(prepared_root, export_root, prepared_sha256):
+def _pilot_files(prepared_root, export_root, prepared_sha256, groups):
     prepared = prepare.read_prepared(prepared_root, expected_prepared_sha256=prepared_sha256)
     export_sha256 = prepared["export_sha256"]
     manifest = data._read_manifest(export_root, export_sha256)
-    rows = prepare.load_prepared(prepared_root, export_root, GROUPS, expected_prepared_sha256=prepared_sha256)
+    rows = prepare.load_prepared(prepared_root, export_root, groups, expected_prepared_sha256=prepared_sha256)
     view = DATA / prepared_sha256
     files = {view / "prepared/prepared.json": (prepared_root / "prepared.json", prepared_sha256),
              view / "export/manifest.json": (export_root / "manifest.json", export_sha256)}
     pinned = [manifest["allocation"], manifest["generation_recipe"]]
-    pinned.extend(entry for group in GROUPS for entry in manifest["groups"][group])
+    pinned.extend(entry for group in groups for entry in manifest["groups"][group])
     for entry in pinned:
         name = Path(entry["path"])
         target = view / "export" / name
@@ -46,19 +46,21 @@ def _add(bundle, relative, raw, mode=0o644):
     bundle.addfile(info, BytesIO(raw))
 
 
-def package(output, *, prepared_root=None, export_root=None, expected_prepared_sha256=None):
-    """Archive code and optionally the complete prepared training and development groups."""
+def package(output, *, prepared_root=None, export_root=None, expected_prepared_sha256=None, smoke_only=False):
+    """Archive code with an optional pinned view, limited to shared-honest payloads for a smoke run."""
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     inputs = prepared_root, export_root, expected_prepared_sha256
-    if any(value is not None for value in inputs) and not all(value is not None for value in inputs):
+    if (smoke_only or any(value is not None for value in inputs)) and not all(value is not None for value in inputs):
         raise ValueError("Supply both input directories and the independent preparation pin together")
     selected = {Path(name): (ROOT / name, None) for name in FILES}
     selected.update({path.relative_to(ROOT): (path, None) for path in (ROOT / "src/monitor_training").glob("*.py")})
     counts = {}
     if prepared_root is not None:
-        files, counts = _pilot_files(Path(prepared_root).resolve(), Path(export_root).resolve(), expected_prepared_sha256)
+        groups = ("shared_honest",) if smoke_only else GROUPS
+        files, counts = _pilot_files(Path(prepared_root).resolve(), Path(export_root).resolve(),
+                                     expected_prepared_sha256, groups)
         selected.update(files)
     head = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True).strip()
     manifest = dict(git_head=head, source="current working-tree bytes, including uncommitted changes",
@@ -88,6 +90,7 @@ if __name__ == "__main__":
     for name in ("output-dir", "prepared-root", "export-root"):
         parser.add_argument(f"--{name}", type=Path, required=name == "output-dir")
     parser.add_argument("--expected-prepared-sha256")
+    parser.add_argument("--smoke-only", action="store_true", help="Include only shared-honest payloads from the pinned view")
     args = parser.parse_args()
     print(package(args.output_dir, prepared_root=args.prepared_root, export_root=args.export_root,
-                  expected_prepared_sha256=args.expected_prepared_sha256))
+                  expected_prepared_sha256=args.expected_prepared_sha256, smoke_only=args.smoke_only))

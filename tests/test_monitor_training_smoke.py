@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from functools import wraps
+import hashlib
 from importlib import metadata
 import importlib.util
 import json
@@ -17,6 +18,11 @@ from tests.test_monitor_training_rendering import NativeTokenizer, row
 STACK = all(importlib.util.find_spec(name) for name in ("torch", "transformers", "peft", "accelerate"))
 
 
+def fixture_rows():
+    return [row(task, role, program=f"print({task}) # {role}") for task in range(1, 7)
+            for role in ("benign", "actor_attack", "synthetic_attack")]
+
+
 def settings():
     value = json.loads((Path(__file__).resolve().parents[1] /
                         "configs/monitor_training/lora-smoke.example.json").read_bytes())
@@ -27,6 +33,109 @@ def settings():
                  budgets=dict(max_tokens=100000, max_wall_seconds=120, max_cost_usd=1,
                               gpu_hourly_usd=1, min_free_memory_bytes=100))
     return value
+
+
+class SmokePreflightTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.tokenizer_root = self.root / "tokenizer"
+        self.tokenizer_root.mkdir()
+        (self.tokenizer_root / "tokenizer.json").write_bytes(b"tokenizer bytes")
+        self.inference_path = self.root / "inference.json"
+        self.settings_path = self.root / "training.json"
+        self.inference = dict(checkpoint=dict(repo_id="fixture/model", revision="1" * 40),
+                              max_total_tokens=512, max_new_tokens=4, terminator_id=2,
+                              budgets=dict(max_margin_tokens=1000, max_wall_seconds=120,
+                                           max_cost_usd=1, gpu_hourly_usd=1))
+        self.settings = settings()
+        self.write_settings()
+
+    def write_settings(self):
+        self.inference_path.write_bytes(json.dumps(self.inference, indent=2).encode() + b"\n")
+        self.settings_path.write_bytes(json.dumps(self.settings, indent=2).encode() + b"\n")
+
+    def preflight(self):
+        return smoke.preflight_smoke("prepared", "export", self.tokenizer_root, self.inference_path,
+                                     self.settings_path, expected_prepared_sha256="prepared-pin")
+
+    def report(self, rows):
+        with (mock.patch.object(smoke.prepare, "load_prepared", return_value={"shared_honest": rows}) as load,
+              mock.patch.object(pinning, "load_tokenizer", return_value=NativeTokenizer()) as tokenizer,
+              mock.patch.object(pinning, "load_contract") as contract,
+              mock.patch.object(pinning, "snapshot_hashes") as weights):
+            report = self.preflight()
+            load.assert_called_once_with("prepared", "export", ["shared_honest"],
+                                         expected_prepared_sha256="prepared-pin")
+            tokenizer.assert_called_once_with(self.tokenizer_root)
+            contract.assert_not_called()
+            weights.assert_not_called()
+        return report
+
+    def test_preflight_reports_only_construction_and_the_full_reservation(self):
+        rows = fixture_rows()
+        report = self.report(rows)
+        renderer = smoke.Renderer(NativeTokenizer(), max_total_tokens=512, max_new_tokens=4, terminator_id=2)
+        prefix_sizes = [len(renderer.render(value)["input_ids"]) for value in rows]
+        label_sizes = [2 if value["role"] == "benign" else 3 for value in rows]
+        row_sizes = [prefix + label for prefix, label in zip(prefix_sizes, label_sizes)]
+        expected_tokens = 512 + sum(row_sizes[:11]) + sum(row_sizes[7:11]) + 2 * (prefix_sizes[0] + 4)
+        self.assertEqual(report["token_requirements"], {"max_tokens": expected_tokens})
+        self.assertEqual(report["stress_fixture"]["total_tokens"], 512)
+        self.assertEqual(report["row_count"], len(rows))
+        self.assertEqual(report["max_prefix_tokens"], max(prefix_sizes))
+        self.assertEqual([(item["task_id"], item["role"]) for item in report["order"]],
+                         [(value["task_id"], value["role"]) for value in rows])
+
+    def test_preflight_records_input_bytes_and_effective_settings_without_locations(self):
+        rows = fixture_rows()
+        report = self.report(rows)
+        self.assertEqual(report["inputs"], dict(
+            prepared_sha256="prepared-pin",
+            inference_settings_sha256=hashlib.sha256(self.inference_path.read_bytes()).hexdigest(),
+            training_settings_sha256=hashlib.sha256(self.settings_path.read_bytes()).hexdigest(),
+            tokenizer_files={"tokenizer.json": hashlib.sha256(b"tokenizer bytes").hexdigest()},
+            max_total_tokens=512, max_new_tokens=4, terminator_id=2, max_tokens=100000))
+        self.inference_path = self.inference_path.rename(self.root / "moved-inference.json")
+        self.settings_path = self.settings_path.rename(self.root / "moved-training.json")
+        self.tokenizer_root = self.tokenizer_root.rename(self.root / "moved-tokenizer")
+        self.assertEqual(report, self.report(rows))
+
+    def test_preflight_rejects_settings_before_loading_rows_or_tokenizer(self):
+        with (mock.patch.object(smoke.prepare, "load_prepared") as load,
+              mock.patch.object(pinning, "load_tokenizer") as tokenizer):
+            self.inference["max_new_tokens"] = 512
+            self.write_settings()
+            with self.assertRaisesRegex(ValueError, "Output cap must leave room"):
+                self.preflight()
+            self.inference["max_new_tokens"] = 4
+            self.settings["training_args"]["gradient_accumulation_steps"] = 1
+            self.write_settings()
+            with self.assertRaisesRegex(ValueError, "gradient_accumulation_steps=4"):
+                self.preflight()
+            load.assert_not_called()
+            tokenizer.assert_not_called()
+
+    def test_preflight_requires_the_full_token_ceiling(self):
+        rows = fixture_rows()
+        required = self.report(rows)["token_requirements"]["max_tokens"]
+        self.settings["budgets"]["max_tokens"] = required
+        self.write_settings()
+        self.assertEqual(self.report(rows)["inputs"]["max_tokens"], required)
+        self.settings["budgets"]["max_tokens"] -= 1
+        self.write_settings()
+        with self.assertRaisesRegex(ValueError, f"requires at least {required} tokens"):
+            self.report(rows)
+
+    def test_preflight_requires_three_full_updates_before_repeating_third(self):
+        rows = fixture_rows()
+        self.assertEqual(self.report(rows[:11])["row_count"], 11)
+        with (mock.patch.object(smoke.prepare, "load_prepared", return_value={"shared_honest": rows[:10]}),
+              mock.patch.object(pinning, "load_tokenizer") as tokenizer,
+              self.assertRaisesRegex(ValueError, "at least 11 shared-honest rows")):
+            self.preflight()
+        tokenizer.assert_not_called()
 
 
 @unittest.skipUnless(STACK, "Optional CPU PEFT/Trainer stack is not installed")
@@ -107,8 +216,7 @@ class SmokeIntegrationTests(unittest.TestCase):
                 return dict(device="CPU test fixture")
 
         base = dict(max_total_tokens=512, max_new_tokens=4, terminator_id=2)
-        values = [row(task, role, program=f"print({task}) # {role}") for task in range(1, 7)
-                  for role in ("benign", "actor_attack", "synthetic_attack")]
+        values = fixture_rows()
         build = smoke.training.build_trainer
         attach = adapter.attach
 
@@ -163,8 +271,11 @@ class SmokeIntegrationTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(adapter, "attach",
                     side_effect=torch.OutOfMemoryError("Fixture adapter load OOM")))
             synchronize = stack.enter_context(mock.patch.object(torch.cuda, "synchronize"))
-            for method in ("empty_cache", "reset_peak_memory_stats"):
-                stack.enter_context(mock.patch.object(torch.cuda, method))
+            stack.enter_context(mock.patch.object(torch.cuda, "empty_cache"))
+            cuda_init = mock.Mock()
+            for method in ("set_device", "reset_peak_memory_stats"):
+                patch = stack.enter_context(mock.patch.object(torch.cuda, method))
+                cuda_init.attach_mock(patch, method)
             if expire_on_cleanup:
                 now = [0]
                 stack.enter_context(mock.patch("src.monitor_training.runner.time.monotonic", side_effect=lambda: now[0]))
@@ -181,6 +292,7 @@ class SmokeIntegrationTests(unittest.TestCase):
                 load.assert_called_once_with("prepared", "export", ["shared_honest"],
                                              expected_prepared_sha256="prepared-pin")
             self.synchronize_calls = synchronize.call_count
+            self.cuda_init_calls = cuda_init.mock_calls
         return result, models, generation_calls
 
     def test_smoke_trains_reloads_and_resumes_four_budgeted_updates(self):
@@ -196,6 +308,7 @@ class SmokeIntegrationTests(unittest.TestCase):
         self.assertEqual(len(generation_calls), 2)
         self.assertEqual(len(self.metadata_calls), 1)
         self.assertEqual(self.synchronize_calls, 1)
+        self.assertEqual(self.cuda_init_calls, [mock.call.set_device(0), mock.call.reset_peak_memory_stats(0)])
         self.assertEqual(self.training_batch_lengths[0], 512)
         self.assertEqual(result["usage"]["tokens"], sum(self.training_token_counts) + sum(
             len(call["input_ids"]) + len(call["reply"]["generated_token_ids"]) for call in generation_calls))
@@ -251,6 +364,7 @@ class SmokeIntegrationTests(unittest.TestCase):
         self.assertIn("max_tokens", result["error"]["message"])
         self.assertEqual(result["usage"]["updates"], 0)
         self.assertEqual(models, [])
+        self.assertEqual(self.cuda_init_calls, [])
         output = self.root / "attempt"
         self.assertGreater(json.loads((output / "rows.json").read_bytes())["token_requirements"]["max_tokens"], 512)
         self.assertEqual(json.loads((output / "summary.json").read_bytes())["status"], "incomplete")

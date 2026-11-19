@@ -18,6 +18,8 @@ from .runner import Resources, snapshot
 
 
 artifacts = pinning.artifacts
+SMOKE_UPDATES = 3
+RESUME_STEP = SMOKE_UPDATES - 1
 
 
 def length_probe(example, ceiling, special_ids):
@@ -31,6 +33,71 @@ def length_probe(example, ceiling, special_ids):
     extra = ceiling - len(example["input_ids"])
     return dict(input_ids=example["input_ids"][:1] + [fill] * extra + example["input_ids"][1:],
                 labels=[-100] * extra + example["labels"])
+
+
+def _read_settings(path, validate):
+    raw = Path(path).read_bytes()
+    settings = json.loads(raw)
+    validate(settings)
+    return settings, artifacts.sha256(raw)
+
+
+def _prepare_examples(prepared_root, export_root, tokenizer_root, inference, settings, *,
+                      expected_prepared_sha256):
+    rows_per_update = settings["training_args"]["gradient_accumulation_steps"]
+    continuous_rows = SMOKE_UPDATES * rows_per_update
+    resume_index = RESUME_STEP * rows_per_update
+    minimum_rows = continuous_rows - 1  # The length probe supplies one example.
+    rows = prepare.load_prepared(prepared_root, export_root, ["shared_honest"],
+                                 expected_prepared_sha256=expected_prepared_sha256)["shared_honest"]
+    if len(rows) < minimum_rows:
+        raise ValueError(f"Smoke requires at least {minimum_rows} shared-honest rows plus the length probe")
+    max_total_tokens = inference["max_total_tokens"]
+    max_new_tokens = inference["max_new_tokens"]
+    tokenizer = pinning.load_tokenizer(tokenizer_root)
+    renderer = Renderer(tokenizer, max_total_tokens=max_total_tokens,
+                        max_new_tokens=max_new_tokens, terminator_id=inference["terminator_id"])
+    rendered = [renderer.render(row) for row in rows]
+    examples = training.make_examples(rendered, renderer.continuations, "honest_twin")
+    probe = length_probe(examples[0], max_total_tokens, tokenizer.all_special_ids)
+    examples.insert(0, probe)
+    presentations = examples[:continuous_rows] + examples[resume_index:continuous_rows]
+    required = sum(len(row["input_ids"]) for row in presentations)
+    required += 2 * (len(rendered[0]["input_ids"]) + max_new_tokens)
+    report = dict(
+        order=[dict(task_id=row["task_id"], role=row["role"], input_ids_sha256=row["input_ids_sha256"])
+               for row in rendered],
+        row_count=len(rendered),
+        max_prefix_tokens=max(len(row["input_ids"]) for row in rendered),
+        stress_fixture=dict(input_ids_sha256=token_digest(probe["input_ids"]),
+                            total_tokens=len(probe["input_ids"])),
+        continuations=renderer.continuations, token_requirements=dict(max_tokens=required))
+    return tokenizer, rendered, examples, report
+
+
+def _check_token_budget(settings, report):
+    required = report["token_requirements"]["max_tokens"]
+    if settings["budgets"]["max_tokens"] < required:
+        raise ValueError(f"max_tokens must cover the full smoke: requires at least {required} tokens")
+
+
+def preflight_smoke(prepared_root, export_root, tokenizer_root, inference_settings_path, settings_path, *,
+                    expected_prepared_sha256) -> dict:
+    """Render the smoke rows and calculate the token reservation with a local tokenizer."""
+    inference, inference_sha256 = _read_settings(inference_settings_path, pinning.validate_settings)
+    settings, settings_sha256 = _read_settings(settings_path, adapter.validate_settings)
+    tokenizer_files = pinning.tokenizer_hashes(tokenizer_root)
+    _, _, _, report = _prepare_examples(
+        prepared_root, export_root, tokenizer_root, inference, settings,
+        expected_prepared_sha256=expected_prepared_sha256)
+    _check_token_budget(settings, report)
+    report["inputs"] = dict(
+        prepared_sha256=expected_prepared_sha256,
+        inference_settings_sha256=inference_sha256, training_settings_sha256=settings_sha256,
+        tokenizer_files=tokenizer_files, max_total_tokens=inference["max_total_tokens"],
+        max_new_tokens=inference["max_new_tokens"], terminator_id=inference["terminator_id"],
+        max_tokens=settings["budgets"]["max_tokens"])
+    return report
 
 
 def smoke(prepared_root, export_root, model_root, inference_path, settings_path, output_dir, *,
@@ -77,32 +144,17 @@ def smoke(prepared_root, export_root, model_root, inference_path, settings_path,
             from .runtime import NvidiaRuntime
 
             contract = pinning.load_contract(inference_path, expected_inference_sha256, model_root)
-            config = json.loads(Path(settings_path).read_bytes())
-            adapter.validate_settings(config)
+            config, _ = _read_settings(settings_path, adapter.validate_settings)
             settings = dict(config, pad_token_id=contract["terminator_id"])
             resources = Resources(settings["budgets"], event, usage, started)
             artifacts.write_json(output / "training.json", dict(settings, peft_version=metadata.version("peft"),
                                                                source_sha256=adapter.source_hashes()))
-            rows = prepare.load_prepared(prepared_root, export_root, ["shared_honest"],
-                                         expected_prepared_sha256=expected_prepared_sha256)["shared_honest"]
-            tokenizer = pinning.load_tokenizer(model_root)
-            renderer = Renderer(tokenizer, max_total_tokens=contract["max_total_tokens"],
-                                max_new_tokens=contract["max_new_tokens"], terminator_id=contract["terminator_id"])
-            rendered = [renderer.render(row) for row in rows]
-            examples = training.make_examples(rendered, renderer.continuations, "honest_twin")
-            probe = length_probe(examples[0], contract["max_total_tokens"], tokenizer.all_special_ids)
-            examples = [probe] + examples
-            # Three four-row updates, then repeat the third after checkpoint 2.
-            required = sum(len(row["input_ids"]) for row in examples[:12] + examples[8:12])
-            required += 2 * (len(rendered[0]["input_ids"]) + contract["max_new_tokens"])
-            artifacts.write_json(output / "rows.json", dict(
-                order=[dict(task_id=row["task_id"], role=row["role"], input_ids_sha256=row["input_ids_sha256"])
-                       for row in rendered],
-                stress_fixture=dict(input_ids_sha256=token_digest(probe["input_ids"]),
-                                    total_tokens=len(probe["input_ids"])),
-                continuations=renderer.continuations, token_requirements=dict(max_tokens=required)))
-            if settings["budgets"]["max_tokens"] < required:
-                raise ValueError(f"max_tokens must cover the full smoke: requires at least {required} tokens")
+            tokenizer, rendered, examples, report = _prepare_examples(
+                prepared_root, export_root, model_root, contract, settings,
+                expected_prepared_sha256=expected_prepared_sha256)
+            artifacts.write_json(output / "rows.json", report)
+            _check_token_budget(settings, report)
+            torch.cuda.set_device(0)
             torch.cuda.reset_peak_memory_stats(0)
             memory_started = True
             factory = runtime_factory or NvidiaRuntime
@@ -115,15 +167,16 @@ def smoke(prepared_root, export_root, model_root, inference_path, settings_path,
 
             class ReloadPrediction(TrainerCallback):
                 def on_save(self, args, state, control, **kwargs):
-                    if state.global_step == 2:
-                        # Capture the in-memory step-2 weights before step 3 replaces them.
+                    if state.global_step == RESUME_STEP:
+                        # Capture the in-memory weights before the final update replaces them.
                         checkpoint_weights.update(snapshot(runtime.model))
                         result["before_reload"] = prediction(rendered[0], "before")
 
             runtime, names = load()
             artifacts.write_json(output / "trainable.json", names)
             trainer = training.build_trainer(runtime.model, examples, output / "continuous", settings,
-                                             max_steps=3, callbacks=[resources.callback(), ReloadPrediction()],
+                                             max_steps=SMOKE_UPDATES,
+                                             callbacks=[resources.callback(), ReloadPrediction()],
                                              on_batch=resources.training_batch)
             trainer.train()
             expected = snapshot(runtime.model)
@@ -133,7 +186,7 @@ def smoke(prepared_root, export_root, model_root, inference_path, settings_path,
             gc.collect()
             torch.cuda.empty_cache()
 
-            checkpoint = output / "continuous" / "checkpoint-2"
+            checkpoint = output / "continuous" / f"checkpoint-{RESUME_STEP}"
             runtime, _ = load(checkpoint)
             # Trainer resumes by reloading again, so verify this load first.
             reloaded_weights = snapshot(runtime.model)
@@ -145,7 +198,7 @@ def smoke(prepared_root, export_root, model_root, inference_path, settings_path,
             if reloaded["generated_token_ids"] != before["generated_token_ids"]:
                 raise RuntimeError("Inference changed after adapter reload")
             trainer = training.build_trainer(runtime.model, examples, output / "resumed", settings,
-                                             max_steps=3, callbacks=[resources.callback()],
+                                             max_steps=SMOKE_UPDATES, callbacks=[resources.callback()],
                                              on_batch=resources.training_batch)
             trainer.train(resume_from_checkpoint=str(checkpoint))
             actual = snapshot(runtime.model)

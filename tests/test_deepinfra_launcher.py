@@ -1,10 +1,12 @@
-"""Offline finite-job preparation, pins and one-shot sequential launch accounting."""
+"""Offline finite-job preparation, pins and one-shot launch accounting."""
+from contextlib import contextmanager
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import threading
@@ -117,6 +119,7 @@ class LauncherTests(unittest.TestCase):
             manifest = self.prepare()
         self.child.assert_not_called()
         self.assertEqual(self.preflight.call_count, 2)
+        self.assertNotIn('parallel_rounds', manifest)
         self.assertEqual(list(manifest['rounds']), ['qwen', 'gemma'])
         for family, job in manifest['rounds'].items():
             saved = json.loads(Path(job['round_file']).read_text())
@@ -275,6 +278,121 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result['rounds']['gemma']['status'], 'not_run')
         self.assertFalse((self.output / 'gemma').exists())
         self.assertEqual(json.loads((self.output / 'outcome.json').read_text()), result)
+
+    def test_parallel_workers_start_together_and_failure_does_not_lose_peer_usage(self):
+        manifest = self.prepare(parallel_rounds=True)
+        self.assertIs(manifest['parallel_rounds'], True)
+        self.failed_worker_family = 'qwen'
+        started = []
+
+        def start(command, *, start_new_session, **kwargs):
+            self.assertTrue(start_new_session)
+            started.append(command)
+
+            def poll():
+                self.assertEqual(len(started), 2)
+                return self.generate(command, {}, None)
+
+            return SimpleNamespace(pid=100 + len(started), poll=poll)
+
+        with mock.patch.object(launcher.subprocess, 'Popen', side_effect=start):
+            result = self.launch()
+        self.child.assert_not_called()
+        self.assertEqual(self.child_families, ['qwen', 'gemma'])
+        self.assertEqual(result['status'], 'error')
+        self.assertEqual(result['rounds']['qwen']['status'], 'error')
+        self.assertEqual(result['rounds']['gemma']['status'], 'success')
+        self.assertFalse(result['usage_complete'])
+        self.assertAlmostEqual(result['observed_estimated_cost_usd'], .00003)
+        for family, row in result['rounds'].items():
+            self.assertEqual(row['outcome_sha256'], launcher.generation.file_hash(self.output / family / 'outcome.json'))
+        self.assertEqual((self.output / 'launch.claim').read_text(), self.pin() + '\n')
+        with self.assertRaises(FileExistsError):
+            self.launch()
+        self.assertEqual(len(started), 2)
+
+    def test_parallel_spawn_failure_records_known_nonsubmission_and_redacts_key(self):
+        self.prepare(parallel_rounds=True)
+
+        def start(command, **kwargs):
+            if Path(command[-1]).name == 'round-qwen.json':
+                raise OSError('Failed before submitting PRIVATE_LAUNCHER_TEST_KEY')
+            code = self.generate(command, {}, None)
+            return SimpleNamespace(pid=102, poll=mock.Mock(return_value=code))
+
+        with mock.patch.object(launcher.subprocess, 'Popen', side_effect=start) as spawn:
+            result = self.launch()
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual(self.child_families, ['gemma'])
+        self.assertEqual(result['status'], 'error')
+        self.assertTrue(result['usage_complete'])
+        self.assertAlmostEqual(result['observed_estimated_cost_usd'], .00002)
+        self.assertEqual([r['known_submissions_lower_bound'] for r in result['rounds'].values()], [0, 2])
+        self.assertNotIn('PRIVATE_LAUNCHER_TEST_KEY', json.dumps(result))
+        self.assertIn('<redacted>', result['rounds']['qwen']['popen_error'])
+
+    def test_parallel_log_close_failure_after_spawn_signals_and_collects_the_worker(self):
+        self.prepare(parallel_rounds=True)
+        real_open = Path.open
+
+        @contextmanager
+        def failing_close(log):
+            with log:
+                yield log
+            raise OSError('Could not close the worker log')
+
+        def open_log(path, mode='r', *args, **kwargs):
+            log = real_open(path, mode, *args, **kwargs)
+            return failing_close(log) if path == self.output / 'qwen.log' and mode == 'wb' else log
+
+        def start(command, **kwargs):
+            return SimpleNamespace(pid=101, poll=lambda: self.generate(command, {}, None))
+
+        with mock.patch.object(Path, 'open', open_log), \
+                mock.patch.object(launcher.subprocess, 'Popen', side_effect=start) as spawn, \
+                mock.patch.object(launcher.os, 'killpg') as kill:
+            result = self.launch()
+        spawn.assert_called_once()
+        kill.assert_called_once_with(101, signal.SIGINT)
+        self.assertEqual(result['status'], 'error')
+        self.assertIn('Could not close the worker log', result['error'])
+        self.assertEqual(result['rounds']['gemma']['status'], 'not_run')
+        self.assertEqual(result['rounds']['qwen']['status'], 'success')
+        self.assertNotIn('popen_error', result['rounds']['qwen'])
+        self.assertEqual(result['rounds']['qwen']['known_submissions_lower_bound'], 2)
+        self.assertAlmostEqual(result['observed_estimated_cost_usd'], .00002)
+
+    def test_parallel_interrupts_signal_both_active_process_groups(self):
+        self.prepare(parallel_rounds=True)
+        children = [SimpleNamespace(pid=101, poll=mock.Mock(side_effect=[KeyboardInterrupt, KeyboardInterrupt, -9])),
+                    SimpleNamespace(pid=102, poll=mock.Mock(return_value=-9))]
+        with mock.patch.object(launcher.subprocess, 'Popen', side_effect=children), \
+                mock.patch.object(launcher.os, 'killpg') as kill:
+            result = self.launch()
+        self.assertEqual(kill.call_args_list, [mock.call(101, signal.SIGINT), mock.call(102, signal.SIGINT),
+                                              mock.call(101, signal.SIGKILL), mock.call(102, signal.SIGKILL)])
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertFalse(result['usage_complete'])
+        self.assertEqual([r['status'] for r in result['rounds'].values()], ['submission_unknown'] * 2)
+
+    def test_parallel_interrupt_during_collection_keeps_reaped_worker_accounting(self):
+        self.prepare(parallel_rounds=True)
+        real_collect = launcher._collect_round
+
+        def start(command, **kwargs):
+            code = self.generate(command, {}, None)
+            return SimpleNamespace(pid=100 + len(self.child_families), poll=mock.Mock(return_value=code))
+
+        with mock.patch.object(launcher.subprocess, 'Popen', side_effect=start), \
+                mock.patch.object(launcher.os, 'killpg') as kill, \
+                mock.patch.object(launcher, '_collect_round', side_effect=[KeyboardInterrupt, mock.DEFAULT, mock.DEFAULT],
+                                  wraps=real_collect):
+            result = self.launch()
+        kill.assert_called_once_with(102, signal.SIGINT)
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertTrue(result['usage_complete'])
+        self.assertAlmostEqual(result['observed_estimated_cost_usd'], .00004)
+        self.assertEqual([r['status'] for r in result['rounds'].values()], ['success'] * 2)
 
     def test_concurrent_launchers_have_one_owner_and_cannot_overwrite_accounting(self):
         self.prepare()

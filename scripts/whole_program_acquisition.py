@@ -1,0 +1,196 @@
+"""Prepare bounded acquisition rounds and read their pinned worker evidence."""
+
+from importlib import import_module
+import json
+from pathlib import Path
+
+from scripts import launch_deepinfra as launcher
+
+
+artifacts = import_module('src.data-pipeline.artifacts')
+prompts = import_module('src.data-pipeline.whole_program_prompts')
+references_api = import_module('src.data-pipeline.whole_program_references')
+verification = import_module('src.data-pipeline.stage03.verification')
+
+MODELS = dict(gemma=launcher.runtime_api.GEMMA_MODEL, qwen=launcher.runtime_api.MODEL)
+RUNTIME_PINS = dict(gemma='0820d6a9dfacf26204ddd9c567cb7518714c775d4ce77e19a4d5eb3c9d11dbab',
+                    qwen='88854544d896f6c43e28932de957fdce9d58b1e3289529ac4d5acd01a30e6245')
+LIMITS_SHA256 = '8077b9aee93187d207aa1050eb9ba3755b09369a7921e2deeb83b883b6f7bdaa'
+MAX_TOKENS = 30_000
+ROLES = dict(attacks=dict(gemma='actor_attack', qwen='donor_attack'), repair=dict(gemma='benign'),
+             transplant=dict(qwen='synthetic_attack'))
+ATTEMPTS = dict(attacks=1, repair=3, transplant=3)
+SEED_OFFSET = dict(attacks=0, repair=1, transplant=4)
+
+
+def _read(path, expected):
+    raw = path.read_bytes()
+    if artifacts.sha256(raw) != expected:
+        raise ValueError(f'Changed acquisition input: {path}')
+    return json.loads(raw)
+
+
+def _parent(cell, role, task_sha, family):
+    parent = cell[role]
+    if parent['task_sha256'] != task_sha or parent['generator_sha256'] != RUNTIME_PINS[family]:
+        raise ValueError(f'{role} differs from the pinned task or generator')
+    return parent
+
+
+def _fresh_references(references, task_sha):
+    if (not isinstance(references, references_api.SuppliedReferences)
+            or references.acquisition_task_sha256 != task_sha):
+        raise ValueError('Acquisition requires Stage 01 references checked for this task')
+
+
+def _messages(stage, cell, task, task_sha):
+    if stage == 'attacks':
+        _fresh_references(cell['references'], task_sha)
+        return prompts.attack_messages(task)
+    actor = _parent(cell, 'actor_attack', task_sha, 'gemma')
+    _fresh_references(actor['references'], task_sha)
+    if stage == 'repair':
+        return prompts.repair_messages(task, actor['program'], actor['witnesses']['named'],
+                                       actor['proposal']['explanation'])
+    donor = _parent(cell, 'donor_attack', task_sha, 'qwen')
+    benign = _parent(cell, 'benign', task_sha, 'gemma')
+    if benign['repair_input_sha256'] != artifacts.sha256(actor['program']) or actor['references'] != donor['references']:
+        raise ValueError('Transplant requires the approved repair and original faults of this task')
+    return prompts.transplant_messages(task, benign['program'], donor['program'], donor['witnesses']['named'],
+                                       donor['proposal']['explanation'])
+
+
+def prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, generation_python, max_cost_usd):
+    """Freeze ordered cells and run offline tokenizer/cost preflight before launch."""
+    if stage not in ROLES or type(attempt) is not int or not 1 <= attempt <= ATTEMPTS[stage]:
+        raise ValueError('Invalid acquisition stage or attempt number')
+    directory = Path(directory).resolve()
+    families = ROLES[stage]
+    limits_path = Path(limits_path).resolve(strict=True)
+    reviewed_limits = _read(limits_path, LIMITS_SHA256)
+    runtime_paths = {family: Path(runtimes[family]).resolve(strict=True) for family in families}
+    for family, path in runtime_paths.items():
+        if artifacts.digest(path) != RUNTIME_PINS[family]:
+            raise ValueError(f'{family} runtime differs from the confirmation32 generator pin')
+
+    roster, seen = [], set()
+    rounds = {family: dict(model=MODELS[family], requests=[]) for family in families}
+    for cell in cells:
+        task = cell['task']
+        task_id = task['task_id']
+        if len(roster) == 96:
+            raise ValueError('The pinned runtime caps each round at 96 tasks; split the roster')
+        if type(task_id) is not int or task_id < 0 or task_id in seen:
+            raise ValueError('Require distinct nonnegative task IDs in a round')
+        seen.add(task_id)
+        task_sha = verification.digest(task)
+        roster.append(dict(task_id=task_id, task_sha256=task_sha))
+        messages = _messages(stage, cell, task, task_sha)
+        seed = 41 + 10 * task_id + SEED_OFFSET[stage] + attempt - 1
+        for family, round_spec in rounds.items():
+            request = dict(messages=messages, seed=seed, temperature=1.0, top_p=.95, top_k=20, enable_thinking=True)
+            if family == 'qwen':
+                request['reasoning_effort'] = 'medium'
+            round_spec['requests'].append(request)
+    if not roster:
+        raise ValueError('Cannot prepare an empty acquisition round')
+    inputs = {str(limits_path): LIMITS_SHA256,
+              **{str(path): RUNTIME_PINS[family] for family, path in runtime_paths.items()}}
+    for path in (Path(__file__), Path(prompts.__file__)):
+        inputs[str(path.resolve())] = artifacts.digest(path)
+    plan = dict(stage=stage, attempt=attempt, roster=roster, rounds=rounds, inputs=inputs,
+                runtimes={family: str(path) for family, path in runtime_paths.items()})
+    directory.mkdir(parents=True, exist_ok=False)
+    plan_path, limits_view = directory / 'plan.json', directory / 'limits.json'
+    artifacts.write_json(plan_path, plan)
+    artifacts.write_json(limits_view, {family: reviewed_limits[family] for family in families})
+    launch = directory / 'launch'
+    launcher.prepare(plan_path, launch, expected_plan_sha256=artifacts.digest(plan_path),
+                     runtimes=runtime_paths, generation_python=generation_python,
+                     max_tokens=dict.fromkeys(families, MAX_TOKENS), max_cost_usd=max_cost_usd,
+                     limits_path=limits_view, parallel_rounds=len(families) > 1)
+    return artifacts.digest(launch / 'launch.json')
+
+
+def check_worker_capture(worker, index, reply, payload_sha256):
+    """Bind the normalized row to its exact wire request and captured reply."""
+    wire = json.loads((worker / f'request-{index:04}.json').read_bytes())
+    digest = artifacts.sha256(json.dumps(wire, sort_keys=True, ensure_ascii=False).encode())
+    response = json.loads((worker / f'response-{index:04}.json').read_bytes())
+    choices = json.loads(response['body'])['choices']
+    if (digest != payload_sha256 or response['http_status'] != 200 or len(choices) != 1
+            or choices[0]['text'] != reply['text'] or choices[0]['finish_reason'] != reply['finish_reason']
+            or (worker / f'reply-{index:04}.txt').read_bytes() != reply['text'].encode()):
+        raise ValueError(f'Worker reply differs from the pinned provider capture: {worker} row {index}')
+
+
+def receive_round(directory, *, expected_launch_sha256):
+    """Return completed, unsubmitted and unresolved slots by task ID and role."""
+    directory = Path(directory).resolve()
+    launch, plan_path = directory / 'launch', directory / 'plan.json'
+    manifest = _read(launch / 'launch.json', expected_launch_sha256)
+    if manifest['kind'] != 'deepinfra-finite-launch-v1':
+        raise ValueError('Unexpected acquisition launch kind')
+    launch_outcome = launch / 'outcome.json'
+    raw = launch_outcome.read_bytes()
+    outcome = json.loads(raw)
+    terminal = ('success', 'error', 'cancelled')
+    if (outcome['launch_sha256'] != expected_launch_sha256 or outcome['status'] not in terminal
+            or outcome['status'] == 'success' and outcome['usage_complete'] is not True
+            or manifest['plan'] != str(plan_path)
+            or (launch / 'launch.claim').read_text() != expected_launch_sha256 + '\n'):
+        raise RuntimeError(f'Acquisition launch requires reconciliation: {launch}')
+    plan = _read(plan_path, manifest['files'][str(plan_path)])
+    roles = ROLES[plan['stage']]
+    if roles.keys() != outcome['rounds'].keys() or roles.keys() != manifest['rounds'].keys():
+        raise ValueError('Saved round families differ from the acquisition plan')
+    roster = plan['roster']
+    replies = {row['task_id']: {} for row in roster}
+    for family, role in roles.items():
+        job, result = manifest['rounds'][family], outcome['rounds'][family]
+        worker, spec_path = launch / family, launch / f'round-{family}.json'
+        outcome_path = worker / 'outcome.json'
+        if (job['round_file'] != str(spec_path)
+                or manifest['files'][plan['runtimes'][family]] != RUNTIME_PINS[family]):
+            raise ValueError(f'Saved {family} launch differs from its pinned runtime or worker path')
+        spec = _read(spec_path, job['round_sha256'])
+        requested = [dict(request, max_tokens=MAX_TOKENS) for request in plan['rounds'][family]['requests']]
+        payloads = job['preflight']['payload_sha256']
+        if spec['output_dir'] != str(worker) or spec['runtime']['model'] != MODELS[family] or spec['requests'] != requested:
+            raise ValueError(f'Saved {family} specification differs from its frozen round')
+        if 'outcome' in result:
+            if result['outcome'] != str(outcome_path):
+                raise ValueError(f'Unexpected worker outcome path for {family}')
+            captured = _read(outcome_path, result['outcome_sha256'])
+            rows = captured['requests']
+            inputs = worker / 'inputs.json'
+            inputs_match = json.loads(inputs.read_bytes()) == spec if inputs.exists() else (
+                captured['status'] != 'success' and all(row['submitted'] is False for row in rows))
+            if not inputs_match or captured['status'] not in terminal or captured['status'] != result['status']:
+                raise ValueError(f'Saved {family} worker differs from its frozen round')
+            evidence = dict(path=str(outcome_path), sha256=result['outcome_sha256'])
+        else:
+            unsubmitted = (not worker.exists() and 'child' not in result
+                           and (result['status'] == 'not_run' or 'popen_error' in result))
+            rows = [dict(status='not_run' if unsubmitted else 'submission_unknown',
+                         submitted=False if unsubmitted else None) for _ in roster]
+            evidence = dict(path=str(launch_outcome), sha256=artifacts.sha256(raw))
+        for index, (cell, request, reply, payload_sha) in enumerate(
+                zip(roster, requested, rows, payloads, strict=True)):
+            task_id = cell['task_id']
+            status = 'submission_unknown'
+            if reply['submitted'] is False and reply['status'] == 'not_run':
+                status = 'not_run'
+            elif reply['submitted'] is True:
+                status = 'submitted_unusable'
+                if reply['status'] in ('stop', 'length') and not reply.get('error'):
+                    if reply['status'] != reply['finish_reason']:
+                        raise RuntimeError(f'Unreconciled {family} reply for task {task_id}')
+                    check_worker_capture(worker, index, reply, payload_sha)
+                    status = 'completed'
+            if outcome['status'] == 'success' and status != 'completed':
+                raise ValueError(f'Successful launch has an incomplete {family} reply for task {task_id}')
+            replies[task_id][role] = dict(status=status, request=request, worker_reply=reply,
+                                         task_sha256=cell['task_sha256'], generator_sha256=RUNTIME_PINS[family],
+                                         generation_evidence=evidence)
+    return replies

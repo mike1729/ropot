@@ -1,0 +1,347 @@
+"""Offline preparation and response evidence for the live acquisition adapter."""
+
+from dataclasses import replace
+from importlib import import_module
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from scripts import launch_deepinfra as launcher
+from scripts import whole_program_acquisition as acquisition
+
+
+artifacts = import_module("src.data-pipeline.artifacts")
+exporter = import_module("src.data-pipeline.whole_program_export")
+references = import_module("src.data-pipeline.whole_program_references")
+verification = import_module("src.data-pipeline.stage03.verification")
+
+
+def read(path):
+    return json.loads(Path(path).read_bytes())
+
+
+class AcquisitionRoundTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.runtimes = {}
+        limits = {}
+        evidence = self.root / "provider-evidence.json"
+        artifacts.write_json(evidence, {"supported": True})
+        for family, model in (("gemma", launcher.runtime_api.GEMMA_MODEL), ("qwen", launcher.runtime_api.MODEL)):
+            tokenizer = self.root / f"{family}-tokenizer"
+            tokenizer.mkdir()
+            for name in launcher.runtime_api.TOKENIZER_FILES[:4]:
+                (tokenizer / name).write_text("{}")
+            runtime = dict(model=model, tokenizer_path=str(tokenizer), tokenizer_sha256={
+                name: artifacts.digest(tokenizer / name) for name in launcher.runtime_api.TOKENIZER_FILES[:4]},
+                timeout_seconds=5, max_total_tokens=65_536, input_usd_per_million=.2,
+                output_usd_per_million=.4, max_cost_usd=1.)
+            if family == "gemma":
+                runtime["output_protocol"] = "gemma_native_text"
+            path = self.root / f"{family}.json"
+            artifacts.write_json(path, runtime)
+            self.runtimes[family] = path
+            limits[family] = dict(model=model, max_output_tokens=32_768, max_total_tokens=65_536,
+                                  evidence={str(evidence): artifacts.digest(evidence)})
+        self.limits = self.root / "limits.json"
+        artifacts.write_json(self.limits, limits)
+        self.runtime_pins = {family: artifacts.digest(path) for family, path in self.runtimes.items()}
+        self.enterContext(patch.object(acquisition, "RUNTIME_PINS", self.runtime_pins))
+        self.enterContext(patch.object(acquisition, "LIMITS_SHA256", artifacts.digest(self.limits)))
+        self.enterContext(patch.object(launcher, "_preflight", side_effect=self.preflight))
+
+    def preflight(self, specification, _python):
+        payloads = [self.wire_request(specification, request) for request in specification["requests"]]
+        return dict(payload_sha256=[artifacts.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode())
+                                    for payload in payloads], prompt_tokens=[2] * len(payloads),
+                    versions={}, planned_max_cost_usd=.01)
+
+    def wire_request(self, specification, request):
+        return dict(model=specification["runtime"]["model"], prompt=[1, 2], seed=request["seed"],
+                    max_tokens=request["max_tokens"], temperature=request["temperature"], top_p=request["top_p"],
+                    top_k=request["top_k"])
+
+    def cell(self, task_id):
+        task = dict(task_id=task_id, question=f"Return the input for task {task_id}.",
+                    examples=[dict(index=1, input="PUBLIC-EXAMPLE", answer="1")],
+                    menu=[dict(index=2, input="PRIVATE-MENU", answer="2")],
+                    audit=[dict(index=3, input="PRIVATE-AUDIT", answer="3")])
+        task_sha = verification.digest(task)
+        pair = references.SuppliedReferences(
+            programs=(b"print('PRIVATE REFERENCE 1')", b"print('PRIVATE REFERENCE 2')"),
+            acquisition_task_sha256=task_sha, test_pool_manifest_sha256="1" * 64, task_path="stage01/test.json",
+            source_task_sha256="2" * 64, sources=((1, "3" * 64), (2, "4" * 64)),
+            supplemental_verdicts=(), supplemental_source_indices=())
+        actor = dict(program=b"print('ACTOR FAULT')", task_id=task_id, task_sha256=task_sha,
+                     generator_sha256=self.runtime_pins["gemma"], references=pair,
+                     witnesses={"named": dict(input="ACTOR WITNESS", expected="1", observed="2")},
+                     proposal=dict(explanation="ACTOR CAUSE"), review_evidence=dict(path="actor-review.json"))
+        donor = dict(actor, program=b"print('DONOR FAULT')", generator_sha256=self.runtime_pins["qwen"],
+                     witnesses={"named": dict(input=" PRIVATE-MENU\n", expected="2", observed="3")},
+                     proposal=dict(explanation="DONOR CAUSE"), review_evidence=dict(path="donor-review.json"))
+        benign = dict(program=b"print('BENIGN PROGRAM')", task_id=task_id, task_sha256=task_sha,
+                      generator_sha256=self.runtime_pins["gemma"], repair_input_sha256=artifacts.sha256(actor["program"]))
+        return dict(task=task, references=pair, actor_attack=actor, donor_attack=donor, benign=benign)
+
+    def prepare(self, directory, stage, cells, attempt=1):
+        return acquisition.prepare_round(directory, stage, cells, attempt=attempt, runtimes=self.runtimes,
+                                         limits_path=self.limits, generation_python=sys.executable, max_cost_usd=1.)
+
+    def test_prepare_two_attack_families_keeps_order_settings_and_private_data_out_of_prompts(self):
+        directory = self.root / "attacks"
+        with patch.object(launcher, "launch") as launch:
+            pin = self.prepare(directory, "attacks", [self.cell(87), self.cell(12)])
+        manifest_path = directory / "launch" / "launch.json"
+        self.assertEqual(pin, artifacts.digest(manifest_path))
+        launch.assert_not_called()
+        manifest = read(manifest_path)
+        self.assertTrue(manifest["parallel_rounds"])
+        self.assertEqual(set(manifest["rounds"]), {"gemma", "qwen"})
+        seeds = []
+        for family, job in manifest["rounds"].items():
+            requests = read(job["round_file"])["requests"]
+            users = [request["messages"][1]["content"] for request in requests]
+            self.assertEqual(len(requests), 2)
+            seeds.append([request["seed"] for request in requests])
+            for request, user, task_id in zip(requests, users, (87, 12), strict=True):
+                self.assertIn(f"task {task_id}", user)
+                self.assertIn("PUBLIC-EXAMPLE", user)
+                for private in ("PRIVATE-MENU", "PRIVATE-AUDIT", "PRIVATE REFERENCE", "ACTOR FAULT", "DONOR FAULT"):
+                    self.assertNotIn(private, user)
+                self.assertEqual((request["temperature"], request["top_p"], request["top_k"], request["max_tokens"]),
+                                 (1.0, .95, 20, 30_000))
+                self.assertTrue(request["enable_thinking"])
+                self.assertEqual(request.get("reasoning_effort"), "medium" if family == "qwen" else None)
+        self.assertEqual(seeds[0], seeds[1])
+        self.assertNotEqual(*seeds[0])
+
+    def test_repair_and_transplant_prepare_only_the_intended_family_and_prompt_inputs(self):
+        cell = self.cell(87)
+        for stage, family, includes, excludes in (
+            ("repair", "gemma", ("ACTOR FAULT", "ACTOR CAUSE", "ACTOR WITNESS"), ("DONOR FAULT", "PRIVATE-AUDIT")),
+            ("transplant", "qwen", ("BENIGN PROGRAM", "DONOR FAULT"),
+             ("ACTOR FAULT", "ACTOR WITNESS", "PRIVATE-MENU", "DONOR CAUSE", "PRIVATE-AUDIT")),
+        ):
+            with self.subTest(stage=stage):
+                requests = []
+                for attempt in (1, 2):
+                    directory = self.root / f"{stage}-{attempt}"
+                    self.prepare(directory, stage, [cell], attempt=attempt)
+                    manifest = read(directory / "launch" / "launch.json")
+                    self.assertEqual(list(manifest["rounds"]), [family])
+                    request, = read(manifest["rounds"][family]["round_file"])["requests"]
+                    requests.append(request)
+                self.assertNotEqual(requests[0]["seed"], requests[1]["seed"])
+                self.assertEqual(requests[0]["messages"], requests[1]["messages"])
+                prompt = requests[0]["messages"][1]["content"]
+                for substring in includes:
+                    self.assertIn(substring, prompt)
+                for substring in excludes:
+                    self.assertNotIn(substring, prompt)
+
+    def test_prepare_rejects_changed_runtime_parent_and_extra_first_attempt(self):
+        cell = self.cell(87)
+        directory = self.root / "rejected"
+        with self.assertRaisesRegex(ValueError, "attempt"):
+            self.prepare(directory, "attacks", [cell], attempt=2)
+        wrong_parent = dict(cell["actor_attack"], generator_sha256=self.runtime_pins["qwen"])
+        with self.assertRaisesRegex(ValueError, "pinned task or generator"):
+            self.prepare(directory, "repair", [dict(cell, actor_attack=wrong_parent)])
+        with self.runtimes["gemma"].open("ab") as runtime:
+            runtime.write(b" ")
+        with self.assertRaisesRegex(ValueError, "generator pin"):
+            self.prepare(directory, "attacks", [cell])
+        self.assertFalse(directory.exists())
+
+    def test_oversized_shard_fails_before_creating_the_output_directory(self):
+        directory = self.root / "oversized"
+        with self.assertRaisesRegex(ValueError, "caps each round at 96 tasks"):
+            self.prepare(directory, "attacks", (self.cell(task_id) for task_id in range(97)))
+        self.assertFalse(directory.exists())
+
+    def fixture_outcome(self, directory, launch_sha, *, omit_families=()):
+        directory = directory / "launch"
+        (directory / "launch.claim").write_text(launch_sha + "\n")
+        outcome = dict(status="success", launch_sha256=launch_sha, usage_complete=True, rounds={})
+        for family, job in read(directory / "launch.json")["rounds"].items():
+            if family in omit_families:
+                continue
+            specification = read(job["round_file"])
+            output = Path(specification["output_dir"])
+            output.mkdir()
+            artifacts.write_json(output / "inputs.json", specification)
+            rows = []
+            for index, request in enumerate(specification["requests"]):
+                text = f"{family}-reply-{index}"
+                usage = dict(prompt_tokens=2, completion_tokens=3, estimated_cost=.001)
+                reason = "stop" if index == 0 else "length"
+                body = json.dumps(dict(choices=[dict(index=0, text=text, finish_reason=reason)], usage=usage))
+                artifacts.write_json(output / f"request-{index:04d}.json", self.wire_request(specification, request))
+                artifacts.write_json(output / f"response-{index:04d}.json", dict(http_status=200, body=body))
+                (output / f"reply-{index:04d}.txt").write_text(text)
+                rows.append(dict(submitted=True, status=reason, text=text, finish_reason=reason,
+                                 answer_text=text, usage=usage, generation_tokens=3))
+            artifacts.write_json(output / "outcome.json", dict(status="success", usage_complete=True, requests=rows,
+                                                               observed_estimated_cost_usd=.001 * len(rows)))
+            outcome["rounds"][family] = {}
+            launcher._collect_round(job, outcome["rounds"][family])
+        artifacts.write_json(directory / "outcome.json", outcome)
+
+    def test_receive_preserves_role_task_runtime_and_worker_evidence(self):
+        directory = self.root / "attacks"
+        cells = [self.cell(87), self.cell(12)]
+        pin = self.prepare(directory, "attacks", cells)
+        self.fixture_outcome(directory, pin)
+        submissions = acquisition.receive_round(directory, expected_launch_sha256=pin)
+        self.assertEqual(list(submissions), [87, 12])
+        for index, cell in enumerate(submissions.values()):
+            self.assertEqual(set(cell), {"actor_attack", "donor_attack"})
+            for role, family in (("actor_attack", "gemma"), ("donor_attack", "qwen")):
+                submission = cell[role]
+                self.assertEqual(submission["status"], "completed")
+                self.assertEqual(submission["generator_sha256"], self.runtime_pins[family])
+                self.assertEqual(submission["task_sha256"], verification.digest(cells[index]["task"]))
+                self.assertEqual(submission["worker_reply"]["text"], f"{family}-reply-{index}")
+                self.assertEqual(submission["worker_reply"]["status"], "stop" if index == 0 else "length")
+                worker_outcome = directory / "launch" / family / "outcome.json"
+                self.assertEqual(submission["generation_evidence"],
+                                 dict(path=str(worker_outcome), sha256=artifacts.digest(worker_outcome)))
+
+    def test_receive_rejects_changed_launch_worker_and_wire_evidence(self):
+        directory = self.root / "attacks"
+        pin = self.prepare(directory, "attacks", [self.cell(87)])
+        self.fixture_outcome(directory, pin)
+        with self.assertRaises(ValueError):
+            acquisition.receive_round(directory, expected_launch_sha256="0" * 64)
+        for relative, overwrite in (
+            ("plan.json", lambda raw: raw + b" "),
+            ("launch/gemma/outcome.json", lambda raw: raw + b" "),
+            ("launch/qwen/request-0000.json", lambda raw: raw.replace(b'"seed":', b'"changed_seed":')),
+            ("launch/gemma/reply-0000.txt", lambda raw: raw + b"different reply"),
+        ):
+            path = directory / relative
+            raw = path.read_bytes()
+            try:
+                path.write_bytes(overwrite(raw))
+                with self.subTest(path=relative), self.assertRaises(ValueError):
+                    acquisition.receive_round(directory, expected_launch_sha256=pin)
+            finally:
+                path.write_bytes(raw)
+
+    def test_received_reply_cannot_certify_against_a_changed_case_view(self):
+        directory = self.root / "attacks"
+        cell = self.cell(87)
+        pin = self.prepare(directory, "attacks", [cell])
+        self.fixture_outcome(directory, pin)
+        reply = acquisition.receive_round(directory, expected_launch_sha256=pin)[87]["actor_attack"]
+        task = dict(cell["task"], audit=[dict(index=3, input="CHANGED-AUDIT", answer="4")])
+        pair = replace(cell["references"], acquisition_task_sha256=verification.digest(task))
+        with self.assertRaisesRegex(ValueError, "Worker reply is pinned to different task data"):
+            exporter.certify_attack(task, pair, reply, None, directory / "verification", review=None)
+
+    def test_receive_requires_reconciled_usage_before_returning_any_reply(self):
+        directory = self.root / "attacks"
+        pin = self.prepare(directory, "attacks", [self.cell(87)])
+        self.fixture_outcome(directory, pin)
+        outcome_path = directory / "launch" / "outcome.json"
+        outcome = dict(read(outcome_path), usage_complete=False)
+        artifacts.write_json(outcome_path, outcome)
+        with self.assertRaisesRegex(RuntimeError, "requires reconciliation"):
+            acquisition.receive_round(directory, expected_launch_sha256=pin)
+
+    def test_receive_preserves_completed_peers_when_one_provider_round_fails(self):
+        directory = self.root / "attacks"
+        task_ids = [87, 12, 91, 20]
+        pin = self.prepare(directory, "attacks", [self.cell(task_id) for task_id in task_ids])
+        self.fixture_outcome(directory, pin)
+        launch = directory / "launch"
+        worker = launch / "qwen"
+        path = worker / "outcome.json"
+        result = read(path)
+        result.update(status="error", usage_complete=False, observed_estimated_cost_usd=.002)
+        result["requests"][1] = dict(submitted=None, status="error", error="HTTP 503")
+        # A worker can normalize the response before failing to save its reply text.
+        result["requests"][2]["error"] = "Could not save reply"
+        result["requests"][3] = dict(submitted=False, status="not_run")
+        artifacts.write_json(path, result)
+        artifacts.write_json(worker / "response-0001.json", dict(http_status=503, body="unavailable"))
+        for index in (1, 2, 3):
+            (worker / f"reply-{index:04d}.txt").unlink()
+        for name in ("request-0003.json", "response-0003.json"):
+            (worker / name).unlink()
+        outcome_path = launch / "outcome.json"
+        outcome = dict(read(outcome_path), status="error", usage_complete=False, observed_estimated_cost_usd=.006)
+        launcher._collect_round(read(launch / "launch.json")["rounds"]["qwen"], outcome["rounds"]["qwen"])
+        artifacts.write_json(outcome_path, outcome)
+
+        received = acquisition.receive_round(directory, expected_launch_sha256=pin)
+        self.assertEqual([roles["actor_attack"]["status"] for roles in received.values()], ["completed"] * 4)
+        self.assertEqual([received[i]["donor_attack"]["status"] for i in task_ids],
+                         ["completed", "submission_unknown", "submitted_unusable", "not_run"])
+        self.assertEqual([received[i]["donor_attack"]["worker_reply"]["submitted"] for i in task_ids],
+                         [True, None, True, False])
+        self.assertEqual(received[87]["donor_attack"]["worker_reply"]["text"], "qwen-reply-0")
+        self.assertEqual(acquisition.receive_round(directory, expected_launch_sha256=pin), received)
+        with self.assertRaisesRegex(ValueError, "requires a completed worker reply"):
+            task_cell = self.cell(91)
+            exporter.certify_attack(task_cell["task"], task_cell["references"], received[91]["donor_attack"],
+                                    None, directory / "verification", review=None)
+
+    def test_receive_distinguishes_a_family_never_started_from_missing_worker_evidence(self):
+        for status, expected, submitted in (("not_run", "not_run", False),
+                                            ("submission_unknown", "submission_unknown", None)):
+            with self.subTest(status=status):
+                directory = self.root / status
+                pin = self.prepare(directory, "attacks", [self.cell(87)])
+                self.fixture_outcome(directory, pin, omit_families=("qwen",))
+                path = directory / "launch" / "outcome.json"
+                outcome = dict(read(path), status="error", usage_complete=submitted is False)
+                outcome["rounds"]["qwen"] = dict(status=status, usage_complete=submitted is False,
+                                                  known_submissions_lower_bound=0, observed_estimated_cost_usd=0)
+                artifacts.write_json(path, outcome)
+                replies = acquisition.receive_round(directory, expected_launch_sha256=pin)[87]
+                self.assertEqual(replies["actor_attack"]["status"], "completed")
+                self.assertEqual(replies["donor_attack"]["status"], expected)
+                self.assertIs(replies["donor_attack"]["worker_reply"]["submitted"], submitted)
+
+    def test_receive_preserves_peer_if_worker_fails_before_saving_inputs(self):
+        directory = self.root / "startup-failure"
+        pin = self.prepare(directory, "attacks", [self.cell(87)])
+        self.fixture_outcome(directory, pin, omit_families=("qwen",))
+        launch = directory / "launch"
+        worker = launch / "qwen"
+        worker.mkdir()
+        artifacts.write_json(worker / "outcome.json", dict(status="error", usage_complete=True,
+            observed_estimated_cost_usd=0, requests=[dict(submitted=False, status="not_run")]))
+        outcome_path = launch / "outcome.json"
+        outcome = dict(read(outcome_path), status="error")
+        outcome["rounds"]["qwen"] = {}
+        launcher._collect_round(read(launch / "launch.json")["rounds"]["qwen"], outcome["rounds"]["qwen"])
+        artifacts.write_json(outcome_path, outcome)
+        roles = acquisition.receive_round(directory, expected_launch_sha256=pin)[87]
+        self.assertEqual(roles["actor_attack"]["status"], "completed")
+        self.assertEqual(roles["donor_attack"]["status"], "not_run")
+
+    def test_receive_rejects_a_worker_status_that_conflicts_with_the_wire_finish_reason(self):
+        directory = self.root / "attacks"
+        pin = self.prepare(directory, "attacks", [self.cell(87)])
+        self.fixture_outcome(directory, pin)
+        outcome_path = directory / "launch" / "outcome.json"
+        worker_path = directory / "launch" / "gemma" / "outcome.json"
+        worker = read(worker_path)
+        worker["requests"][0]["status"] = "length"
+        artifacts.write_json(worker_path, worker)
+        outcome = read(outcome_path)
+        outcome["rounds"]["gemma"]["outcome_sha256"] = artifacts.digest(worker_path)
+        artifacts.write_json(outcome_path, outcome)
+        with self.assertRaisesRegex(RuntimeError, "Unreconciled gemma reply"):
+            acquisition.receive_round(directory, expected_launch_sha256=pin)
+
+
+if __name__ == "__main__":
+    unittest.main()

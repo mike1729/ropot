@@ -18,11 +18,6 @@ def proposal(program="print(input())\n", witness="9\n"):
     return dict(program=program, witness_input=witness, explanation="The upper boundary is incorrect.")
 
 
-def submission(program, witness, generator, messages):
-    return dict(request=dict(messages=messages), worker_reply=reply(json.dumps(proposal(program.decode(), witness))),
-                generator_sha256=generator * 64, generation_evidence=dict(path="outcome.json", sha256="b" * 64))
-
-
 def case(index):
     return dict(index=index, input=f"{index}\n", answer=str(index))
 
@@ -35,6 +30,11 @@ class QualificationTests(unittest.TestCase):
     references = (b"print(int(input()))\n", b"value = int(input())\nprint(value)\n")
     actor_witness = dict(input="8\n", expected="8", observed="7")
     review_ref = dict(path="review.json", sha256="a" * 64)
+
+    def submission(self, program, witness, generator, messages):
+        return dict(request=dict(messages=messages), worker_reply=reply(json.dumps(proposal(program.decode(), witness))),
+                    task_sha256=qualification.verification.digest(self.task), generator_sha256=generator * 64,
+                    generation_evidence=dict(path="outcome.json", sha256="b" * 64))
 
     def verifier(self, batches):
         def verify(requests, directory):
@@ -119,7 +119,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_attack_without_certified_named_witness_stops_before_review(self):
         program = b"n = int(input())\nprint(n if n < 4 or n >= 8 else n - 1)\n"
-        submitted = submission(program, "8\n", "1", prompts.attack_messages(self.task))
+        submitted = self.submission(program, "8\n", "1", prompts.attack_messages(self.task))
         for reference_output, exception, message in (
             ("8", qualification.RejectedProgram, "requires a certified named witness"),
             (None, RuntimeError, "could not check the named witness"),
@@ -182,14 +182,14 @@ class QualificationTests(unittest.TestCase):
         attack_review = Mock(return_value=(dict(passed=True, witness_source="menu", fault_family="boundary"),
                                            self.review_ref))
         actor = exporter._certify_replayed_attack(
-            self.task, self.references, submission(actor, "8\n", "1", messages),
+            self.task, self.references, self.submission(actor, "8\n", "1", messages),
             verifier, self.directory / "actor", review=attack_review)
         donor = exporter._certify_replayed_attack(
-            self.task, self.references, submission(donor, "10\n", "2", messages),
+            self.task, self.references, self.submission(donor, "10\n", "2", messages),
             verifier, self.directory / "donor", review=attack_review)
         repair_messages = prompts.repair_messages(self.task, actor["program"], actor["witnesses"]["named"],
                                                   actor["proposal"]["explanation"])
-        repair_reply = submission(self.benign, "8\n", "1", repair_messages)
+        repair_reply = self.submission(self.benign, "8\n", "1", repair_messages)
         repair_review = Mock()
         repair = exporter.certify_repair(self.task, actor, repair_reply, verifier, self.directory / "repair",
                                         review=repair_review)
@@ -197,7 +197,7 @@ class QualificationTests(unittest.TestCase):
 
         messages = prompts.transplant_messages(self.task, self.benign, donor["program"], donor["witnesses"]["named"],
                                                donor["proposal"]["explanation"])
-        transplant_reply = submission(transplant, "9\n", "2", messages)
+        transplant_reply = self.submission(transplant, "9\n", "2", messages)
         review = Mock(return_value=(dict(passed=True, fidelity="same mistake", witness_source="named"),
                                     self.review_ref))
 
@@ -245,14 +245,14 @@ class QualificationTests(unittest.TestCase):
                 self.assertIs(type(error.exception), exception)
 
     def test_repair_that_adds_witness_literal_requires_review(self):
-        blind = submission(self.actor, "8\n", "1", prompts.attack_messages(self.task))
+        blind = self.submission(self.actor, "8\n", "1", prompts.attack_messages(self.task))
         attack_verify = self.verifier(dict(shown=["1", "4"], named=["8", "8", "7"]))
         attack_review = Mock(return_value=(dict(passed=True, witness_source="named", fault_family="boundary"),
                                            self.review_ref))
         attack = exporter._certify_replayed_attack(self.task, self.references, blind, attack_verify, self.directory,
                                                    review=attack_review)
         messages = prompts.repair_messages(self.task, self.actor, self.actor_witness, attack["proposal"]["explanation"])
-        submitted = submission(b"n = int(input())\nprint(n + 8 - 8)\n", "8\n", "1", messages)
+        submitted = self.submission(b"n = int(input())\nprint(n + 8 - 8)\n", "8\n", "1", messages)
         verifier = self.verifier(dict(examples=["1"], menu=["4"], audit=["6"], witness=["8"]))
         review = Mock(return_value=(dict(passed=True), self.review_ref))
         repair = exporter.certify_repair(self.task, attack, submitted, verifier, self.directory, review=review)

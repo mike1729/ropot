@@ -175,8 +175,24 @@ it from the repository root with a new destination.
 .venv/bin/python -m scripts.replay_whole_program /tmp/confirmation32-replay
 ```
 
-The replay export contains only development rows. Live provider dispatch, review
-queues, retry orchestration and the independently pinned allocation remain open.
+The replay export contains only development rows. The finite provider adapter
+in `scripts.whole_program_acquisition` provides `prepare_round` and
+`receive_round`. Preparation freezes the ordered task IDs, exact prompts and
+retry seeds for one attack, repair or transplant round, then preflights the
+pinned DeepInfra runtimes without API calls. Seeds depend on task ID, stage
+and attempt number, so changing shard boundaries preserves them. The pinned
+runtime ceilings allow at most 96 tasks per round. Split the 100 construction
+tasks into at least two shards while retaining the original runtime files.
+
+Launch the prepared `launch` subdirectory explicitly using the
+[finite launcher](support/deepinfra-launcher.md) and the returned manifest
+digest. The first-submission round runs Gemma and Qwen in parallel. The other
+stages each run one model. `receive_round` preserves valid paid replies from
+failed launches and marks each remaining task and role as never submitted,
+submission unknown, or submitted without a usable reply. Only never-submitted
+slots are eligible for a first dispatch in a later launch. Confirmation32 uses
+the same provider-capture checks. Review queues, retry orchestration and the
+independently pinned allocation remain open.
 
 ### 100+50 acquisition decisions pending the allocation freeze
 

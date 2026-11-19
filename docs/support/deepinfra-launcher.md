@@ -59,8 +59,10 @@ After reviewing the prepared job, export the key in the launcher environment:
 ```
 
 Launch rechecks every pin and both rendered rounds before the first worker starts.
-It processes families in plan order and stops before later families on a technical
-failure. `outcome.json` retains known charges, submission lower bounds and separate
+By default it processes families in plan order and stops before later families on
+a technical failure. Prepare with `--parallel-rounds` to start both families after
+preflight and collect each family's outcome independently. `outcome.json` binds
+worker outcome hashes and retains known charges, submission lower bounds and separate
 usage completeness; unresolved work is never recorded as free. Worker directories
 and logs stay intact. A permanent exclusive `launch.claim` prevents concurrent or
 repeated launches from overwriting accounting. Retry and resume are refused. The existing

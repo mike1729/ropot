@@ -58,13 +58,18 @@ def _entry(task, reply, result, verdicts, evidence_references, edit, **lineage):
 
 
 def _submission(task, reply, messages):
+    if reply.get("status", "completed") != "completed":
+        raise ValueError("Certification requires a completed worker reply")
+    task_sha = qualification.verification.digest(task)
+    if reply.get("task_sha256") != task_sha:
+        raise ValueError(f"Worker reply is pinned to different task data for task {task['task_id']}")
     if reply["request"]["messages"] != messages:
         raise ValueError(f"Unexpected request messages for task {task['task_id']}")
     try:
         program, proposal = qualification.extract(reply["worker_reply"])
     except (ValueError, SyntaxError, TokenError) as error:
         raise RejectedProgram(str(error)) from error
-    return dict(task_id=task["task_id"], task_sha256=qualification.verification.digest(task),
+    return dict(task_id=task["task_id"], task_sha256=task_sha,
                 program=program, proposal=proposal,
                 generator_sha256=reply["generator_sha256"], generation_evidence=reply["generation_evidence"])
 

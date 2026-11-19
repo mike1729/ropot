@@ -1,17 +1,21 @@
 """Prepare a finite DeepInfra job offline, then explicitly launch its pinned rounds."""
 import argparse
+from hashlib import sha256
 import importlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+from time import sleep
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 loop = importlib.import_module('src.data-pipeline.stage03.generation_loop')
 runtime_api = importlib.import_module('src.data-pipeline.stage03.deepinfra_runtime')
 generation = runtime_api.generation
+# Historical Stage 03 runtime aliases. Acquisition uses Gemma as actor and Qwen as donor.
 SOURCES = dict(qwen='actor', gemma='synthetic')
 
 # This interpreter owns the pinned tokenizer packages. No key or HTTP is needed.
@@ -41,7 +45,7 @@ def _preflight(specification, python):
 
 
 def prepare(plan_path, output_dir, *, expected_plan_sha256, runtimes, generation_python,
-            max_tokens, max_cost_usd, limits_path):
+            max_tokens, max_cost_usd, limits_path, parallel_rounds=False):
     """Render every round before publishing a launch manifest; never send HTTP."""
     directory = Path(output_dir).absolute()
     if directory.exists():
@@ -53,7 +57,7 @@ def prepare(plan_path, output_dir, *, expected_plan_sha256, runtimes, generation
     families = list(plan['rounds'])
     if (not families or set(families) - SOURCES.keys() or set(runtimes) != set(families)
             or set(max_tokens) != set(families) or set(limits) != set(families)
-            or not runtime_api.positive(max_cost_usd)):
+            or not runtime_api.positive(max_cost_usd) or type(parallel_rounds) is not bool):
         raise ValueError('Require finite matching rounds, runtimes, limits and a total ceiling')
     python = str(Path(generation_python).absolute())  # Preserve the venv symlink path.
     files = {str(p): generation.file_hash(p) for p in (plan_path, limits_path)}
@@ -96,6 +100,8 @@ def prepare(plan_path, output_dir, *, expected_plan_sha256, runtimes, generation
         raise ValueError('All rounds together exceed the planned spending ceiling')
     manifest = dict(kind='deepinfra-finite-launch-v1', plan=str(plan_path), generation_python=python,
                     files=files, rounds=jobs, max_cost_usd=max_cost_usd, reserved_max_cost_usd=total)
+    if parallel_rounds:
+        manifest['parallel_rounds'] = True
     directory.mkdir(parents=True, exist_ok=False)
     for family, job in jobs.items():
         path = directory / f'round-{family}.json'
@@ -105,6 +111,110 @@ def prepare(plan_path, output_dir, *, expected_plan_sha256, runtimes, generation
     return manifest
 
 
+def _collect_round(job, current):
+    outcome_path = Path(loop.read(job['round_file'])['output_dir']) / 'outcome.json'
+    if outcome_path.exists():
+        raw = outcome_path.read_bytes()
+        outcome = json.loads(raw)
+        current.update(status=outcome['status'], usage_complete=outcome['usage_complete'],
+                       known_submissions_lower_bound=sum(r['submitted'] is True for r in outcome['requests']),
+                       observed_estimated_cost_usd=outcome['observed_estimated_cost_usd'],
+                       outcome=str(outcome_path), outcome_sha256=sha256(raw).hexdigest(), error=outcome.get('error'))
+        return outcome
+    if 'popen_error' in current:
+        current.update(status='error', usage_complete=True)
+    else:
+        current.update(status='submission_unknown', usage_complete=False)
+    return None
+
+
+def _run_parallel(manifest, rounds, persist, key):
+    """Own both process groups in the launcher, including interruption and reaping."""
+    active, failed = {}, []
+    primary = None
+
+    def signal_children(signum):
+        for family, child in active.items():
+            # Collection can be interrupted after poll has reaped this child.
+            if 'returncode' in rounds[family].get('child', {}):
+                continue
+            try:
+                os.killpg(child.pid, signum)
+            except ProcessLookupError:
+                pass
+
+    try:
+        for family, job in manifest['rounds'].items():
+            loop.check_files(manifest['files'])
+            loop.check_files({job['round_file']: job['round_sha256']})
+            current = rounds[family]
+            current.update(status='running', usage_complete=False)
+            persist()
+            try:
+                with Path(current['child_log']).open('wb') as output:
+                    command = [manifest['generation_python'], str(runtime_api.WORKER), job['round_file']]
+                    active[family] = subprocess.Popen(command, start_new_session=True, stdout=output,
+                                                       stderr=subprocess.STDOUT, cwd=ROOT)
+            except OSError as error:
+                # Closing the log can fail after Popen has already started the worker.
+                if family in active:
+                    raise
+                current.update(status='error', usage_complete=True, popen_error=repr(error).replace(key, '<redacted>'))
+                failed.append(family)
+            else:
+                pid = active[family].pid
+                current['child'] = dict(pid=pid, pgid=pid)
+            persist()
+    except BaseException as error:
+        primary = error
+        signal_children(signal.SIGINT)
+
+    while active:
+        try:
+            for family, child in list(active.items()):
+                code = child.poll()
+                if code is None:
+                    continue
+                current = rounds[family]
+                current.setdefault('child', dict(pid=child.pid, pgid=child.pid))['returncode'] = code
+                try:
+                    outcome = _collect_round(manifest['rounds'][family], current)
+                except Exception as error:
+                    current.update(status='submission_unknown', usage_complete=False,
+                                   error=repr(error).replace(key, '<redacted>'))
+                    outcome = None
+                if code != 0 or outcome is None or outcome['status'] != 'success':
+                    failed.append(family)
+                del active[family]
+                persist()
+            if active:
+                sleep(.1)
+        except BaseException as error:
+            signal_children(signal.SIGKILL if primary is not None else signal.SIGINT)
+            primary = primary or error
+    if primary is not None:
+        raise primary
+    if failed:
+        raise RuntimeError(f'Failed parallel rounds: {", ".join(failed)}')
+
+
+def _run_serial(manifest, rounds, persist):
+    for family, job in manifest['rounds'].items():
+        loop.check_files(manifest['files'])
+        loop.check_files({job['round_file']: job['round_sha256']})
+        current = rounds[family]
+        current.update(status='running', usage_complete=False)
+        persist()
+        try:
+            code = loop.run_child([manifest['generation_python'], str(runtime_api.WORKER), job['round_file']],
+                                  current, persist)
+        finally:
+            outcome = _collect_round(job, current)
+            persist()
+        if code != 0 or outcome is None or outcome['status'] != 'success':
+            raise RuntimeError(f'{family} failed; later rounds remain not run')
+
+
 def launch(directory, *, expected_sha256):
     """Dispatch once after all pins and both rendered payloads still agree."""
     directory = Path(directory).absolute()
@@ -112,7 +222,7 @@ def launch(directory, *, expected_sha256):
     if generation.file_hash(path) != expected_sha256:
         raise ValueError('Changed launch manifest')
     manifest = loop.read(path)
-    if manifest['kind'] != 'deepinfra-finite-launch-v1':
+    if manifest['kind'] != 'deepinfra-finite-launch-v1' or type(manifest.get('parallel_rounds', False)) is not bool:
         raise ValueError('Unknown launch manifest')
     if ((directory / 'launch.claim').exists() or (directory / 'outcome.json').exists() or any((directory / family).exists()
             or (directory / f'{family}.log').exists() for family in manifest['rounds'])):
@@ -145,31 +255,10 @@ def launch(directory, *, expected_sha256):
 
     persist()
     try:
-        for family, job in manifest['rounds'].items():
-            loop.check_files(manifest['files'])
-            loop.check_files({job['round_file']: job['round_sha256']})
-            current = result['rounds'][family]
-            current.update(status='running', usage_complete=False)
-            persist()
-            code, outcome = None, None
-            try:
-                code = loop.run_child([manifest['generation_python'], str(runtime_api.WORKER),
-                                       job['round_file']], current, persist)
-            finally:
-                outcome_path = Path(loop.read(job['round_file'])['output_dir']) / 'outcome.json'
-                if outcome_path.exists():
-                    outcome = loop.read(outcome_path)
-                    current.update(status=outcome['status'], usage_complete=outcome['usage_complete'],
-                        known_submissions_lower_bound=sum(r['submitted'] is True for r in outcome['requests']),
-                        observed_estimated_cost_usd=outcome['observed_estimated_cost_usd'],
-                        outcome=str(outcome_path), error=outcome.get('error'))
-                elif 'popen_error' in current:
-                    current.update(status='error', usage_complete=True)
-                else:
-                    current.update(status='submission_unknown', usage_complete=False)
-                persist()
-            if code != 0 or outcome is None or outcome['status'] != 'success':
-                raise RuntimeError(f'{family} failed; later rounds remain not run')
+        if manifest.get('parallel_rounds', False):
+            _run_parallel(manifest, result['rounds'], persist, key)
+        else:
+            _run_serial(manifest, result['rounds'], persist)
         result['status'] = 'success'
     except BaseException as error:
         result.update(status='error' if isinstance(error, Exception) else 'cancelled',
@@ -189,6 +278,7 @@ def main():
     prep.add_argument('--generation-python', required=True)
     prep.add_argument('--limits', type=Path, required=True)
     prep.add_argument('--max-cost-usd', type=float, required=True)
+    prep.add_argument('--parallel-rounds', action='store_true')
     for family in SOURCES:
         prep.add_argument(f'--{family}-runtime', type=Path)
         prep.add_argument(f'--{family}-max-tokens', type=int)
@@ -202,7 +292,7 @@ def main():
     caps = {f: getattr(args, f'{f}_max_tokens') for f in runtimes}
     prepared = prepare(args.plan, args.output, expected_plan_sha256=args.plan_sha256,
         runtimes=runtimes, generation_python=args.generation_python, max_tokens=caps,
-        max_cost_usd=args.max_cost_usd, limits_path=args.limits)
+        max_cost_usd=args.max_cost_usd, limits_path=args.limits, parallel_rounds=args.parallel_rounds)
     review = {}
     for family, job in prepared['rounds'].items():
         specification = loop.read(job['round_file'])

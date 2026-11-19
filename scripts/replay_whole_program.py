@@ -7,6 +7,8 @@ from importlib import import_module
 import json
 from pathlib import Path
 
+from scripts.whole_program_acquisition import check_worker_capture
+
 
 artifacts = import_module('src.data-pipeline.artifacts')
 ATTACK_RUN = 'whole-program-generation-pilot-20261118-confirmation32'
@@ -103,16 +105,7 @@ def _reply(root, extract, round_data, row, request, model, runtime_sha, report, 
         raise ValueError(f'Program is missing an exact passing request: {report}')
     index, = matches
     reply = replies[index]
-    worker = Path(evidence['path']).parent
-    wire_request = _read(worker / f'request-{index:04}.json')
-    wire_response = _read(worker / f'response-{index:04}.json')
-    choices = json.loads(wire_response['body'])['choices']
-    wire_digest = artifacts.sha256(json.dumps(wire_request, sort_keys=True, ensure_ascii=False).encode())
-    if (wire_digest != payloads[index] or wire_response['http_status'] != 200
-            or len(choices) != 1 or choices[0]['text'] != reply['text']
-            or choices[0]['finish_reason'] != reply['finish_reason']
-            or (worker / f'reply-{index:04}.txt').read_bytes() != reply['text'].encode()):
-        raise ValueError(f'Archived worker reply differs from provider evidence: {worker} row {index}')
+    check_worker_capture(Path(evidence['path']).parent, index, reply, payloads[index])
     program, proposal = extract(reply)
     path = archive_path(root, (report / row['program']).relative_to(root))
     if not path.is_relative_to(report) or artifacts.sha256(program) != row['program_sha256'] or (
@@ -314,6 +307,8 @@ def replay(data_root, output_dir):
     tasks = []
     for record in records:
         task, references, replies = (record[key] for key in ('task', 'references', 'replies'))
+        for reply in replies.values():
+            reply['task_sha256'] = verification.digest(task)
         directory = Path(str(task['task_id']))
         verifiers = {role: _saved_verifier(submission, root, verification) for role, submission in replies.items()}
         transplant = replies['synthetic_attack']

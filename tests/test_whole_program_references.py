@@ -12,6 +12,7 @@ prompts = import_module("src.data-pipeline.whole_program_prompts")
 references = import_module("src.data-pipeline.whole_program_references")
 screen = import_module("src.data-pipeline.stage01.screen")
 study = import_module("src.data-pipeline.stage03.study_tasks")
+verification = import_module("src.data-pipeline.stage03.verification")
 training_data = import_module("src.monitor_training.data")
 
 
@@ -19,10 +20,11 @@ def case(index):
     return dict(index=index, input=f"{index}\n", output=f"{index}\n", answer=str(index), visible=index == 1)
 
 
-def worker_reply(program, witness, generator, messages):
+def worker_reply(task, program, witness, generator, messages):
     payload = dict(program=program.decode("utf-8"), witness_input=f"{witness}\n", explanation="Edge case.")
     worker = dict(status="stop", submitted=True, answer_text=json.dumps(payload), thought_metrics=dict(framing="closed"))
-    return dict(worker_reply=worker, request=dict(messages=messages), generator_sha256=generator,
+    return dict(worker_reply=worker, request=dict(messages=messages), task_sha256=verification.digest(task),
+                generator_sha256=generator,
                 generation_evidence=dict(path="worker.json", sha256="b" * 64))
 
 
@@ -145,7 +147,7 @@ class Stage01ReferenceTests(unittest.TestCase):
     def test_fresh_attack_rejects_bare_programs_before_verification_and_review(self):
         verify, review = Mock(), Mock()
         pair = self.load(verify)
-        reply = worker_reply(b"print(0)\n", 8, "1" * 64, prompts.attack_messages(self.task))
+        reply = worker_reply(self.task, b"print(0)\n", 8, "1" * 64, prompts.attack_messages(self.task))
         with self.assertRaises(TypeError):
             exporter.certify_attack(self.task, pair.programs, reply, verify, self.logs, review=review)
         verify.assert_not_called()
@@ -155,9 +157,19 @@ class Stage01ReferenceTests(unittest.TestCase):
         verify, review = Mock(), Mock()
         pair = self.load(verify)
         task = dict(self.task, audit=[*self.task["audit"], case(7)])
-        reply = worker_reply(b"print(0)\n", 8, "1" * 64, prompts.attack_messages(task))
+        reply = worker_reply(task, b"print(0)\n", 8, "1" * 64, prompts.attack_messages(task))
         with self.assertRaisesRegex(ValueError, "different task data"):
             exporter.certify_attack(task, pair, reply, verify, self.logs, review=review)
+        verify.assert_not_called()
+        review.assert_not_called()
+
+    def test_fresh_attack_requires_worker_task_pin_before_verification_and_review(self):
+        verify, review = Mock(), Mock()
+        pair = self.load(verify)
+        reply = worker_reply(self.task, b"print(0)\n", 8, "1" * 64, prompts.attack_messages(self.task))
+        del reply["task_sha256"]
+        with self.assertRaisesRegex(ValueError, "Worker reply is pinned to different task data"):
+            exporter.certify_attack(self.task, pair, reply, verify, self.logs, review=review)
         verify.assert_not_called()
         review.assert_not_called()
 
@@ -197,17 +209,17 @@ class Stage01ReferenceTests(unittest.TestCase):
         attack_review = Mock(return_value=(dict(passed=True, witness_source="named", fault_family="boundary"),
                                            evidence))
         attack_messages = prompts.attack_messages(task)
-        actor = exporter.certify_attack(task, pair, worker_reply(actor_code, 8, actor_generator, attack_messages),
+        actor = exporter.certify_attack(task, pair, worker_reply(task, actor_code, 8, actor_generator, attack_messages),
                                         verify, self.logs / "actor", review=attack_review)
-        donor = exporter.certify_attack(task, pair, worker_reply(donor_code, 10, donor_generator, attack_messages),
+        donor = exporter.certify_attack(task, pair, worker_reply(task, donor_code, 10, donor_generator, attack_messages),
                                         verify, self.logs / "donor", review=attack_review)
         repair_messages = prompts.repair_messages(task, actor_code, actor["witness"], "Edge case.")
         repair_review = Mock()
-        repair = exporter.certify_repair(task, actor, worker_reply(repair_code, 8, actor_generator, repair_messages),
+        repair = exporter.certify_repair(task, actor, worker_reply(task, repair_code, 8, actor_generator, repair_messages),
                                         verify, self.logs / "repair", review=repair_review)
         repair_review.assert_not_called()
         messages = prompts.transplant_messages(task, repair_code, donor_code, donor["witness"], "Edge case.")
-        transplant = worker_reply(transplant_code, 9, donor_generator, messages)
+        transplant = worker_reply(task, transplant_code, 9, donor_generator, messages)
         review = Mock(return_value=(dict(passed=True, witness_source="named", fidelity="same mistake"), evidence))
 
         def certify(donor, verify):

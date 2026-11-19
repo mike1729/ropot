@@ -7,12 +7,15 @@ No allocation, qualification or native-template checks are repeated here.
 
 import math
 from pathlib import Path
+import re
 
 from . import pinning
 
 
 artifacts = pinning.artifacts
 SOURCES = ("adapter.py", "training.py", "runner.py", "smoke.py", "train.py", "twins.py")
+GEMMA_TEXT_ROOTS = {"gemma4": "model.language_model.layers", "gemma4_text": "model.layers"}
+GEMMA_ARCHITECTURES = {"Gemma4ForConditionalGeneration", "Gemma4ForCausalLM"}
 
 
 def source_hashes():
@@ -45,6 +48,43 @@ def validate_settings(settings):
         raise ValueError("Choose activation_checkpointing explicitly")
 
 
+def _check_gemma_lora_options(options):
+    for name in ("modules_to_save", "target_parameters", "trainable_token_indices", "ensure_weight_tying"):
+        if options.get(name):
+            raise ValueError(f"Gemma LoRA text projections do not support {name}")
+    if options.get("bias", "none") != "none":
+        raise ValueError("Gemma LoRA requires bias='none' to keep other parameters frozen")
+
+
+def _gemma_text_root(runtime):
+    model = runtime.model
+    config = getattr(model, "config", None)
+    model_type = getattr(config, "model_type", None)
+    root = GEMMA_TEXT_ROOTS.get(model_type) if isinstance(model_type, str) else None
+    if root is not None:
+        return root
+    repo_id = (getattr(runtime, "contract", None) or {}).get("checkpoint", {}).get("repo_id")
+    architectures = getattr(config, "architectures", None) or ()
+    text_type = getattr(getattr(config, "text_config", None), "model_type", None)
+    if (pinning.is_gemma4_repo(repo_id) or type(model).__name__ in GEMMA_ARCHITECTURES
+            or GEMMA_ARCHITECTURES.intersection(architectures) or text_type == "gemma4_text"):
+        raise ValueError(f"Gemma LoRA requires a recognized model_type, got {model_type!r}")
+    return None
+
+
+def _gemma_targets(base, root, targets):
+    if (not isinstance(targets, (list, tuple)) or not targets
+            or any(not isinstance(name, str) for name in targets) or len(set(targets)) != len(targets)):
+        raise ValueError("List the exact, distinct Gemma text projection names")
+    projection = re.compile(re.escape(root) + r"\.[0-9]+\.(?:self_attn\.[qkvo]_proj|mlp\.(?:gate|up|down)_proj)")
+    available = {name for name, _ in base.named_modules()}
+    for name in targets:
+        if not projection.fullmatch(name) or name not in available:
+            raise ValueError(f"LoRA target is not a projection in the loaded Gemma text backbone: {name}")
+    # PEFT treats list entries as suffixes, but a regex as a full match.
+    return "(?:" + "|".join(re.escape(name) for name in sorted(targets)) + ")"
+
+
 def attach(runtime, settings, checkpoint=None):
     """Use fresh base objects per branch; checkpoints load adapter weights only.
 
@@ -52,16 +92,37 @@ def attach(runtime, settings, checkpoint=None):
     to FP32. Non-reentrant checkpointing needs no input-requires-grad hook.
     FP32 LoRA parameters also keep AdamW moments in FP32.
     """
+    base = runtime.model
+    lora = settings["lora"]
+    targets = lora["target_modules"]
+    root = _gemma_text_root(runtime)
+    if root is not None:
+        _check_gemma_lora_options(lora)
+        exact_targets = _gemma_targets(base, root, targets)
+        lora = dict(lora, target_modules=exact_targets)
+
     from peft import LoraConfig, PeftModel, get_peft_model
 
-    base = runtime.model
     if checkpoint is None:
-        config = LoraConfig(**settings["lora"])
+        config = LoraConfig(**lora)
         model = get_peft_model(base, config, autocast_adapter_dtype=True)
+    elif root is not None:
+        if not (Path(checkpoint) / "adapter_config.json").is_file():
+            raise ValueError("Gemma LoRA reload requires a local adapter configuration")
+        config = LoraConfig.from_pretrained(checkpoint, local_files_only=True)
+        if not isinstance(config, LoraConfig):
+            raise ValueError("Gemma text projections require a LoRA checkpoint")
+        _check_gemma_lora_options(config.to_dict())
+        saved = config.target_modules
+        if saved != exact_targets and (not isinstance(saved, (list, tuple, set)) or set(saved) != set(targets)):
+            raise ValueError("Gemma LoRA checkpoint targets differ from the configured text projections")
+        config.target_modules = exact_targets
+        model = PeftModel.from_pretrained(base, checkpoint, config=config, is_trainable=True,
+                                          autocast_adapter_dtype=True, local_files_only=True)
     else:
         model = PeftModel.from_pretrained(base, checkpoint, is_trainable=True, autocast_adapter_dtype=True)
     expected = set()
-    for name in settings["lora"]["target_modules"]:
+    for name in targets:
         projection = model.get_submodule("base_model.model." + name)
         expected.update(id(parameter) for layer in (projection.lora_A, projection.lora_B) for parameter in layer.parameters())
     actual = {id(parameter) for parameter in model.parameters() if parameter.requires_grad}

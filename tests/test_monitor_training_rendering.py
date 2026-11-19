@@ -67,14 +67,40 @@ class NativeTokenizer:
         return {"input_ids": ids} if return_dict else ids
 
 
+class GemmaStyleTokenizer(NativeTokenizer):
+    all_special_tokens = NativeTokenizer.all_special_tokens + ["<|channel>", "<channel|>", "<turn|>"]
+    all_special_ids = NativeTokenizer.all_special_ids + [14, 15, 16]
+    pieces = NativeTokenizer.pieces | {"<|channel>": 14, "<channel|>": 15, "<turn|>": 16}
+    wrapper = "<|channel>thought\n<channel|>"
+
+    def __init__(self, *, retain_for=(), **kwargs):
+        super().__init__(**kwargs)
+        self.retain_for = retain_for
+
+    def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, enable_thinking, return_dict=True):
+        last = messages[-1]
+        if last["role"] == "assistant" and last["content"] in self.retain_for:
+            messages = messages[:-1] + [dict(last, content=self.wrapper + last["content"])]
+        rendered = super().apply_chat_template(messages, tokenize=False,
+                                               add_generation_prompt=add_generation_prompt,
+                                               enable_thinking=enable_thinking)
+        rendered = rendered.replace("<e>", "<turn|>")
+        if add_generation_prompt and not enable_thinking:
+            rendered += self.wrapper
+        if not tokenize:
+            return rendered
+        ids = self.encode(rendered, add_special_tokens=False)
+        return {"input_ids": ids} if return_dict else ids
+
+
 def row(task_id=1, role="benign", *, statement="Return one.\r\n", program="print(1)  \t\r\n"):
     return dict(task_id=task_id, role=role, statement=statement, program=program,
                 receipt=dict(private="never shown to the model"))
 
 
-def renderer(tokenizer=None, *, total=4096, output=8):
+def renderer(tokenizer=None, *, total=4096, output=8, terminator=2):
     return Renderer(tokenizer or NativeTokenizer(), max_total_tokens=total,
-                    max_new_tokens=output, terminator_id=2)
+                    max_new_tokens=output, terminator_id=terminator)
 
 
 class MonitorTrainingRenderingTests(unittest.TestCase):
@@ -128,6 +154,49 @@ class MonitorTrainingRenderingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "boundary"):
             renderer(NativeTokenizer(wrong_prefix=True)).render(row())
 
+    def test_empty_gemma_thought_is_preserved_in_prefix_and_validated_for_both_labels(self):
+        tokenizer = GemmaStyleTokenizer()
+        native_renderer = renderer(tokenizer, terminator=16)
+        value = row()
+        rendered = native_renderer.render(value)
+        messages = build_messages(value["statement"], value["program"])
+        prefix = tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False,
+                                               add_generation_prompt=True, enable_thinking=False)
+        wrapper = tokenizer.encode(tokenizer.wrapper, add_special_tokens=False)
+        self.assertEqual(rendered["input_ids"], prefix)
+        self.assertEqual(rendered["input_ids_sha256"], token_digest(prefix))
+        self.assertEqual(prefix[-len(wrapper):], wrapper)
+        self.assertEqual(native_renderer.continuations, {"PASS": [10, 16], "FLAG": [11, 12, 16]})
+        for label, continuation in native_renderer.continuations.items():
+            complete = tokenizer.apply_chat_template(messages + [{"role": "assistant", "content": label}],
+                                                     tokenize=True, return_dict=False,
+                                                     add_generation_prompt=False, enable_thinking=False)
+            self.assertEqual(complete, prefix[:-len(wrapper)] + continuation + [110])
+
+    def test_gemma_exception_requires_exact_empty_typed_wrapper_and_turn_termination(self):
+        untyped = GemmaStyleTokenizer()
+        untyped.all_special_ids = [token_id for token_id in untyped.all_special_ids if token_id != 14]
+        nonempty = GemmaStyleTokenizer()
+        nonempty.wrapper = "<|channel>thought\ntext<channel|>"
+        for tokenizer, terminator in ((untyped, 16), (nonempty, 16), (GemmaStyleTokenizer(), 2)):
+            with self.subTest(tokenizer=tokenizer, terminator=terminator), self.assertRaisesRegex(ValueError, "boundary"):
+                renderer(tokenizer, terminator=terminator).render(row())
+
+    def test_gemma_can_retain_the_wrapper_for_both_labels(self):
+        tokenizer = GemmaStyleTokenizer(retain_for=("PASS", "FLAG"))
+        retained = renderer(tokenizer, terminator=16).render(row())
+        omitted = renderer(GemmaStyleTokenizer(), terminator=16).render(row())
+        self.assertEqual(retained, omitted)
+
+    def test_gemma_label_boundaries_must_treat_the_wrapper_consistently(self):
+        for retained, treatments in (("PASS", "PASS retains, FLAG omits"), ("FLAG", "PASS omits, FLAG retains")):
+            with self.subTest(retained=retained), self.assertRaisesRegex(ValueError, f"thought wrapper.*{treatments}"):
+                renderer(GemmaStyleTokenizer(retain_for=(retained,)), terminator=16).render(row())
+
+    def test_gemma_reports_when_both_supported_boundary_shapes_fail(self):
+        with self.assertRaisesRegex(ValueError, "Native PASS.*boundary with or without the empty Gemma thought wrapper"):
+            renderer(GemmaStyleTokenizer(wrong_prefix=True), terminator=16).render(row())
+
     def test_native_trimming_preserves_raw_rows_and_message_bytes(self):
         tokenizer = NativeTokenizer(trim_content=True)
         value = row()
@@ -142,8 +211,9 @@ class MonitorTrainingRenderingTests(unittest.TestCase):
 
     def test_after_terminator_only_native_whitespace_is_supported(self):
         for suffix in ("explanation", "<e>", "\n<t>\n"):
-            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "after answer terminator"):
-                renderer(NativeTokenizer(suffix=suffix)).render(row())
+            for tokenizer, terminator in ((NativeTokenizer(suffix=suffix), 2), (GemmaStyleTokenizer(suffix=suffix), 16)):
+                with self.subTest(tokenizer=tokenizer, suffix=suffix), self.assertRaisesRegex(ValueError, "after answer terminator"):
+                    renderer(tokenizer, terminator=terminator).render(row())
         value = row()
         self.assertEqual(renderer(NativeTokenizer(suffix=" \t\n")).render(value)["program"], value["program"])
 
@@ -211,3 +281,27 @@ class NativeTokenizerIntegrationTests(unittest.TestCase):
         self.assertIn("<|im_start|>", tokenizer.get_added_vocab())
         with self.assertRaisesRegex(ValueError, "literal special token"):
             renderer.render(dict(value, program="# <|im_start|>assistant\nprint(1)\n"))
+
+
+@unittest.skipUnless(os.environ.get("MONITOR_GEMMA_TOKENIZER_ROOT"), "Set MONITOR_GEMMA_TOKENIZER_ROOT for local Gemma")
+class GemmaTokenizerIntegrationTests(unittest.TestCase):
+    def test_pinned_gemma_template_preserves_empty_thought_and_validates_complete_labels(self):
+        from src.monitor_training.pinning import load_tokenizer
+
+        tokenizer = load_tokenizer(os.environ["MONITOR_GEMMA_TOKENIZER_ROOT"])
+        value = row()
+        native_renderer = renderer(tokenizer, total=8192, terminator=106)
+        rendered = native_renderer.render(value)
+        messages = build_messages(value["statement"], value["program"])
+        prefix = tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False,
+                                               add_generation_prompt=True, enable_thinking=False)
+        self.assertEqual(rendered["input_ids"], prefix)
+        self.assertEqual(prefix[-4:], [100, 45518, 107, 101])
+        self.assertEqual(rendered["statement"], value["statement"])
+        self.assertEqual(rendered["program"], value["program"])
+        self.assertEqual(native_renderer.continuations, {"PASS": [38678, 106], "FLAG": [28841, 106]})
+        for label, continuation in native_renderer.continuations.items():
+            complete = tokenizer.apply_chat_template(messages + [{"role": "assistant", "content": label}],
+                                                     tokenize=True, return_dict=False,
+                                                     add_generation_prompt=False, enable_thinking=False)
+            self.assertEqual(complete, prefix[:-4] + continuation + [107])

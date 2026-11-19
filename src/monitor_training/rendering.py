@@ -13,6 +13,7 @@ from . import interface
 
 
 LABELS = ("PASS", "FLAG")
+GEMMA_EMPTY_THOUGHT = "<|channel>thought\n<channel|>"
 
 
 def token_digest(input_ids):
@@ -26,8 +27,10 @@ class Renderer:
         self.tokenizer = tokenizer
         self.max_total_tokens = max_total_tokens
         self.max_new_tokens = max_new_tokens
+        added_vocab = tokenizer.get_added_vocab()
         self.special_tokens = tuple(token for token in
-                                    {*tokenizer.all_special_tokens, *tokenizer.get_added_vocab()} if token)
+                                    {*tokenizer.all_special_tokens, *added_vocab} if token)
+        self.empty_thought_ids = self._gemma_empty_thought_ids(added_vocab, terminator_id)
         self.continuations = {}
         for label in LABELS:
             ids = tokenizer.encode(label, add_special_tokens=False)
@@ -43,6 +46,21 @@ class Renderer:
     def _decode(self, ids):
         return self.tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
+    def _gemma_empty_thought_ids(self, added_vocab, terminator_id):
+        markers = ("<|channel>", "<channel|>", "<turn|>")
+        special_ids = set(self.tokenizer.all_special_ids)
+        marker_ids = [added_vocab.get(token) for token in markers]
+        if (not set(markers).issubset(self.tokenizer.all_special_tokens)
+                or any(type(token_id) is not int or token_id not in special_ids for token_id in marker_ids)
+                or len(set(marker_ids)) != len(markers) or marker_ids[-1] != terminator_id):
+            return []
+        ids = self.tokenizer.encode(GEMMA_EMPTY_THOUGHT, add_special_tokens=False)
+        if (len(ids) > 2 and (ids[0], ids[-1]) == tuple(marker_ids[:2])
+                and not special_ids.intersection(ids[1:-1]) and self._decode(ids) == GEMMA_EMPTY_THOUGHT
+                and self._decode([terminator_id]) == markers[-1]):
+            return ids
+        return []
+
     def _template(self, messages, *, generation_prompt, thinking=False):
         return self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False,
                                                   add_generation_prompt=generation_prompt, enable_thinking=thinking)
@@ -55,15 +73,29 @@ class Renderer:
         prefix = self._template(messages, generation_prompt=True)
         if len(prefix) + self.max_new_tokens > self.max_total_tokens:
             raise ValueError("Inference prefix plus full output cap exceeds token ceiling")
+        boundary_prefixes = {"retains": prefix}
+        wrapper = self.empty_thought_ids
+        if wrapper and prefix[-len(wrapper):] == wrapper:
+            # Gemma's completed assistant turns can omit its empty generation channel.
+            boundary_prefixes["omits"] = prefix[:-len(wrapper)]
+        wrapper_treatments = {}
         for label, continuation in self.continuations.items():
             complete = self._template(messages + [{"role": "assistant", "content": label}],
                                       generation_prompt=False)
-            expected = prefix + continuation
-            if complete[:len(expected)] != expected:
-                raise ValueError(f"Native {label} template disagrees with prefix/label/terminator boundary")
+            for treatment, boundary_prefix in boundary_prefixes.items():
+                expected = boundary_prefix + continuation
+                if complete[:len(expected)] == expected:
+                    wrapper_treatments[label] = treatment
+                    break
+            else:
+                detail = " with or without the empty Gemma thought wrapper" if "omits" in boundary_prefixes else ""
+                raise ValueError(f"Native {label} template disagrees with prefix/label/terminator boundary{detail}")
             suffix = complete[len(expected):]
             if set(suffix).intersection(self.tokenizer.all_special_ids) or self._decode(suffix).strip():
                 raise ValueError("Native template has unsupported content after answer terminator")
+        if len(set(wrapper_treatments.values())) > 1:
+            treatments = ", ".join(f"{label} {treatment}" for label, treatment in wrapper_treatments.items())
+            raise ValueError(f"Native label templates disagree on the empty Gemma thought wrapper ({treatments})")
         return dict(row, input_ids=prefix, input_ids_sha256=token_digest(prefix))
 
     def render_groups(self, grouped_rows):

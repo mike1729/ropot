@@ -213,6 +213,22 @@ class MonitorTrainingPinningTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "immutable upstream checkpoint"):
             pinning.validate_settings(settings)
 
+    def test_repository_identity_is_required_for_new_and_reused_contracts(self):
+        output, _, record = self.freeze_fixture()
+        for repo_id in (None, "", "google/ gemma-4-31B-it"):
+            with self.subTest(repo_id=repo_id):
+                settings = deepcopy(self.settings)
+                settings["checkpoint"]["repo_id"] = repo_id
+                self.settings_path.write_text(json.dumps(settings))
+                with self.environment() as tokenizer, self.assertRaisesRegex(ValueError, r"checkpoint\.repo_id"):
+                    pinning.freeze(self.model, self.settings_path, self.root / "missing-repo")
+                tokenizer.from_pretrained.assert_not_called()
+                record["checkpoint"]["repo_id"] = repo_id
+                contract = output / "contract.json"
+                pinning.artifacts.write_json(contract, record)
+                with self.environment(), self.assertRaisesRegex(ValueError, r"checkpoint\.repo_id"):
+                    pinning.load_contract(contract, pinning.artifacts.digest(contract), self.model)
+
     def test_unknown_or_fixed_settings_are_rejected_before_tokenizer_loading(self):
         for field, value in (("backend", "other"), ("numerical_base", "bf16"),
                              ("attention", "flash_attention_2"), ("seed", 18), ("requested_temperature", 1),

@@ -130,6 +130,11 @@ Build training from the same tokenized inference prefix (native template with
 add_generation_prompt=True and thinking disabled), then append validated label/
 terminator token IDs. Still test prefix equality, boundaries, special-token
 duplication and masks against the native template; invent no reasoning targets.
+Gemma's native no-thinking generation prefix includes an empty thought wrapper
+that is absent from its completed assistant turns. Keep those tokens in the
+inference and training prefix. Validation permits that exact difference when
+checking both labels against the native assistant turn and terminator. Both
+labels must handle the wrapper consistently.
 Budget and record log likelihoods for both complete label continuations, including
 the terminator. The higher likelihood determines the untrained base verdict by
 [forced choice](twin-training-plan.md#1-qualify-the-interface). From shared honest
@@ -177,8 +182,10 @@ microbatch 1, accumulation 4, seed 17. Explicitly configure the scheduler; do no
 inherit Trainer's linear-decay default. Before smoke, choose betas/epsilon, clipping,
 initialization, exact text-backbone projection names, dtypes and checkpointing
 settings; record them in the run's settings snapshot before updating weights.
-Freeze all other parameters. PEFT exposes explicit target modules and adapter
-initialization in its [LoRA configuration](https://huggingface.co/docs/peft/main/en/developer_guides/lora);
+Freeze all other parameters. Gemma LoRA targets must name supported attention
+or MLP projections within the text layers. A pinned Gemma 4 repository requires
+a supported loaded model type before attachment or reload. PEFT exposes target
+modules and adapter initialization in its [LoRA configuration](https://huggingface.co/docs/peft/main/en/developer_guides/lora);
 audit the selected architecture rather than assuming generic module names match.
 
 Use only shared-honest construction material for smoke. Exercise the longest

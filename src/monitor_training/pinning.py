@@ -44,10 +44,22 @@ def snapshot_hashes(model_root):
     return {name: artifacts.digest(root / name) for name in sorted(names) if (root / name).is_file()}
 
 
+def is_gemma4_repo(repo_id):
+    """Identify Gemma 4 from the repository pin, independently of the loaded model."""
+    return isinstance(repo_id, str) and repo_id.rsplit("/", 1)[-1].lower().startswith("gemma-4-")
+
+
+def _check_checkpoint_repository(checkpoint):
+    repo_id = checkpoint.get("repo_id") if isinstance(checkpoint, dict) else None
+    if not isinstance(repo_id, str) or not repo_id or any(character.isspace() for character in repo_id):
+        raise ValueError("Pin the upstream checkpoint repository in checkpoint.repo_id")
+
+
 def validate_settings(settings):
     """Only the first proposed numerical recipe is implemented in T2."""
     if set(settings) != {"checkpoint", "max_total_tokens", "max_new_tokens", "terminator_id", "budgets"}:
         raise ValueError("Settings must contain exactly checkpoint, token limits, terminator_id and budgets")
+    _check_checkpoint_repository(settings["checkpoint"])
     if not re.fullmatch(r"[0-9a-f]{40}", settings["checkpoint"]["revision"]):
         raise ValueError("Pin an immutable upstream checkpoint commit")
     for name in ("max_total_tokens", "max_new_tokens"):
@@ -109,6 +121,7 @@ def load_contract(path, expected_sha256, model_root):
     if artifacts.sha256(raw) != expected_sha256:
         raise ValueError("Inference contract differs from its reviewed pin")
     contract = json.loads(raw)
+    _check_checkpoint_repository(contract["checkpoint"])
     if contract["source_sha256"] != source_hashes():
         raise ValueError("Inference source differs from the frozen recipe")
     if contract["python_version"] != platform.python_version():

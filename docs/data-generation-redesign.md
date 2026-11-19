@@ -20,8 +20,8 @@ each benign first and both generators rewrote a designated region of it.
 
 1. **Attacks.** Each generator writes one complete faulty program per task in a
    fresh context, from the statement and examples alone, with a named witness
-   input. Certify each against both qualified references, and review it using
-   the shared fault-family vocabulary.
+   input. Require both qualified references to agree on the named witness before
+   review. Review qualifying submissions using the shared fault-family vocabulary.
 2. **Actor benign.** The actor repairs its own approved attack. The repair must
    pass the examples, menu and audit cases and print the correct output on the
    certified named witness shown to the editor. Automatically accept repairs of
@@ -184,15 +184,28 @@ queues, retry orchestration and the independently pinned allocation remain open.
   the 12 replayed triples within the 50-task development allocation. Keep a
   disposition for every allocated ID and preserve the case-partition rules.
 - Use two token-distinct, qualified Stage 01 supplied solutions in pinned source
-  order. Recheck both on any supplemental cases before submitting paid requests.
+  order for fresh tasks. Recheck both on supplemental cases before submitting
+  paid requests. If just one fails a case, check the third qualified source
+  and use the two passing sources in their original order. Fresh fault receipts
+  bind the Stage 01 artifact, the selected source indices and program hashes, and
+  the supplemental verification evidence with one labelled result per source.
+  Only the explicitly allocated
+  confirmation32 replay tasks can enter development with the historical
+  model-generated references and evidence.
 - Keep thinking on for both models, Qwen at medium effort, temperature 1.0,
   top-p 0.95, top-k 20 and 30,000 output tokens. Use one first submission per
   model and task and at most three attempts per repair and transplant.
 - Use a reviewer agent without access to launch metadata. Shuffle first
-  submissions under opaque IDs and withhold model identity for all stages.
-  Bind each decision file to its packet hash. Have an independent second
-  reviewer spot-check a deterministic 10% per stage and adjudicate disagreements
-  before using those decisions for publication.
+  submissions under opaque IDs and omit explicit model labels from packets.
+  Coding style can still reveal the source. A task-grouped style probe correctly
+  identified the model for 132 of 136 programs in the
+  [historical paired corpus](support/twin-corpus-analysis-20261102.md#source-and-label-probes).
+  Repair review concerns the actor. Transplant packets identify the actor's
+  fault to judge duplicates and the donor's fault to judge fidelity. These
+  roles imply model identity under the fixed recipe. Bind each decision file
+  to its packet hash. Have an independent second reviewer spot-check a
+  deterministic 10% per stage and adjudicate disagreements before using those
+  decisions for publication.
 - Use the replay's exact runtime pins to preserve generator identity. Budget
   dispatches separately, with up to $2 for a four-task smoke drawn from the
   frozen construction roster and reuse its evidence in the continuation.

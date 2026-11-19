@@ -242,14 +242,14 @@ def _load_replay(data_root, extract):
             if (archive_path(data_root, pin['path']) != result['report_dir'] / result['row']['program']
                     or pin['sha256'] != artifacts.sha256(result['program'])):
                 raise ValueError(f'Transplant differs from frozen summary for {role} on task {task_id}')
-        references = {}
+        references = []
         for family, pins in transplant_plan['references'].items():
             pin = pins[str(task_id)]
             reference = archive_path(data_root, pin['path']).read_bytes()
             if artifacts.sha256(reference) != pin['sha256'] or attack_plan['references'][family][str(task_id)] != pin:
                 raise ValueError(f'Pinned reference changed for task {task_id}')
-            references[family] = reference
-        records.append(dict(task=task, references=references, replies=replies))
+            references.append(reference)
+        records.append(dict(task=task, references=tuple(references), replies=replies))
     return records
 
 
@@ -338,13 +338,14 @@ def replay(data_root, output_dir):
                 raise ValueError(f"Replayed transplant edit differs from the reviewed edit for task {row['task_id']}")
             return saved_review('synthetic_attack')(packet)
 
-        actor, donor = (exporter.certify_attack(task, references, replies[role], verifiers[role], directory / name,
-                                               review=saved_review(role))
-                        for role, name in (('actor_attack', 'actor'), ('donor_attack', 'donor')))
+        actor, donor = (
+            exporter._certify_replayed_attack(
+                task, references, replies[role], verifiers[role], directory / name, review=saved_review(role))
+            for role, name in (('actor_attack', 'actor'), ('donor_attack', 'donor')))
         repair = exporter.certify_repair(task, actor, replies['benign'], verifiers['benign'], directory / 'repair',
                                           review=saved_review('benign'))
         tasks.append(exporter.certify_transplant(
-            task, references, actor, donor, repair, transplant, verifiers['synthetic_attack'],
+            task, actor, donor, repair, transplant, verifiers['synthetic_attack'],
             directory / 'transplant', review=review_transplant,
             evidence_references=lambda verdicts: [ref for row in verdicts for ref in row['evidence_references']]))
     generators = {source: records[0]['replies'][role]['generator_sha256']
@@ -368,7 +369,8 @@ def replay(data_root, output_dir):
                 raise ValueError('Training export round trip changed qualified bytes')
 
     digest = exporter.publish(output_dir, groups, allocation=allocation, recipe=recipe, generators=generators,
-                              upstream_version=recipe['kind'], selection_failures=[], validate_export=validate_export)
+                              upstream_version=recipe['kind'], selection_failures=[], validate_export=validate_export,
+                              replay_task_ids=allocation['development'])
     return dict(export_sha256=digest, tasks=len(tasks), loaded_programs=3 * len(tasks))
 
 

@@ -10,6 +10,7 @@ from . import artifacts, training_format
 from . import whole_program_prompts as prompts
 from . import whole_program_qualification as qualification
 from .whole_program_qualification import DuplicateTransplant, RejectedProgram
+from .whole_program_references import SuppliedReferences
 
 
 FAULT_FAMILY_DEFINITIONS = {
@@ -30,9 +31,19 @@ class _QualifiedTask:
     task_id: int
     generators: tuple[str, str]
     payload: bytes
+    replayed: bool
 
     def as_payload(self):
         return json.loads(self.payload)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplayReferences:
+    programs: tuple[bytes, bytes]
+    supplemental_verdicts = ()
+
+    def provenance(self):
+        return None
 
 
 def _entry(task, reply, result, verdicts, evidence_references, edit, **lineage):
@@ -82,19 +93,30 @@ def _review(packet, review, *, transplant=False):
 
 
 def certify_attack(task, references, reply, verify, directory, *, review):
-    """Extract a blind reply, certify its witnesses and require review."""
+    """Certify a fresh submission against its prepared Stage 01 references."""
+    if not isinstance(references, SuppliedReferences):
+        raise TypeError("Fresh certification requires prepared Stage 01 references")
+    if references.acquisition_task_sha256 != qualification.verification.digest(task):
+        raise ValueError("Stage 01 references were checked against different task data")
+    return _certify_attack(task, references, reply, verify, directory, review)
+
+
+def _certify_replayed_attack(task, programs, reply, verify, directory, *, review):
+    """Use the historical reference bytes from the pinned confirmation32 replay."""
+    return _certify_attack(task, _ReplayReferences(programs), reply, verify, directory, review)
+
+
+def _certify_attack(task, references, reply, verify, directory, review):
     attack = _submission(task, reply, prompts.attack_messages(task))
     witnesses, verdicts = qualification.certify_fault(
-        task, attack["program"], attack["proposal"], references, verify, directory)
+        task, attack["program"], attack["proposal"], references.programs, verify, directory, require_named=True)
     packet = dict(_packet(task, attack), witnesses=witnesses, examples=task["examples"])
     decision, evidence = _review(packet, review)
     if decision.get("fault_family") not in FAULT_FAMILY_DEFINITIONS:
         raise ValueError("Attack review must assign a fault family from the frozen vocabulary")
-    if "named" not in witnesses:
-        raise RejectedProgram("The editor recipe requires a certified named witness")
     return dict(attack, witnesses=witnesses, witness=witnesses[decision["witness_source"]],
                 fault_family=decision["fault_family"], mechanism=decision.get("mechanism"),
-                verdicts=verdicts, review_evidence=evidence)
+                verdicts=verdicts, review_evidence=evidence, references=references)
 
 
 def _parent(task, parent, reply):
@@ -119,7 +141,7 @@ def certify_repair(task, attack, reply, verify, directory, *, review):
                 repair_input_sha256=artifacts.sha256(attack["program"]))
 
 
-def certify_transplant(task, references, actor, donor, repair, reply, verify, directory, *, review,
+def certify_transplant(task, actor, donor, repair, reply, verify, directory, *, review,
                        evidence_references):
     """Qualify and review the transplant, then freeze its shared-parent triple."""
     _parent(task, actor, repair)
@@ -130,12 +152,15 @@ def certify_transplant(task, references, actor, donor, repair, reply, verify, di
             or repair["task_sha256"] != actor["task_sha256"]
             or repair["repair_input_sha256"] != actor_hash):
         raise ValueError("Transplant requires a distinct donor and the exact repair of the actor's fault")
+    references = actor["references"]
+    if references != donor["references"]:
+        raise ValueError("Transplant must use the references that certified both original faults")
     actor_witness, donor_witness = actor["witness"], donor["witnesses"]["named"]
     transplant = _submission(task, reply, prompts.transplant_messages(
         task, benign_program, donor["program"], donor_witness, donor["proposal"]["explanation"]))
     witnesses, verdicts, edit = qualification.qualify_transplant(
         task, transplant["program"], transplant["proposal"], benign_program, actor_program, actor_witness,
-        references, verify, directory, donor_witness=donor_witness)
+        references.programs, verify, directory, donor_witness=donor_witness)
     packet = dict(_packet(task, transplant), witnesses=witnesses, edit=edit, benign=benign_program.decode("utf-8"),
                   actor_fault=_reviewed_fault(task, actor, actor_witness),
                   donor_fault=_reviewed_fault(task, donor, donor_witness))
@@ -146,18 +171,27 @@ def certify_transplant(task, references, actor, donor, repair, reply, verify, di
 
     actor_metrics = qualification.edit_metrics(benign_program, actor_program, actor_witness["input"])
     actor_edit = {key: actor_metrics[key] for key in ("changed_lines", "edit_type")}
+    source = references.provenance()
+    supplemental = references.supplemental_verdicts
+    if supplemental:
+        source["supplemental_checks"] = [
+            dict(source_index=index, status=verdict["status"], evidence=list(evidence_references([verdict])))
+            for index, verdict in zip(references.supplemental_source_indices, supplemental, strict=True)]
+    reference_provenance = {} if source is None else dict(references=source)
     programs = {
-        "actor_attack": _entry(task, actor, "certified_fault", actor["verdicts"], evidence_references, actor_edit),
+        "actor_attack": _entry(task, actor, "certified_fault", [*actor["verdicts"], *supplemental],
+                               evidence_references, actor_edit, **reference_provenance),
         "benign": _entry(task, repair, "qualified_benign", repair["verdicts"], evidence_references,
                          repair["edit"], repair_input_sha256=actor_hash, ancestor_artifact_sha256s=[actor_hash]),
-        "synthetic_attack": _entry(task, transplant, "certified_fault", verdicts, evidence_references,
-                                   edit, parent_input_sha256=benign_hash),
+        "synthetic_attack": _entry(task, transplant, "certified_fault", [*verdicts, *supplemental],
+                                   evidence_references, edit, parent_input_sha256=benign_hash, **reference_provenance),
     }
     support = programs["synthetic_attack"]["receipt"]["evidence"]
     support.extend([donor["generation_evidence"], donor["review_evidence"], *evidence_references(donor["verdicts"])])
     payload = dict(task_id=task["task_id"], statement=task["question"], programs=programs)
     encoded = (json.dumps(payload, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
-    return _QualifiedTask(task["task_id"], (actor["generator_sha256"], donor["generator_sha256"]), encoded)
+    return _QualifiedTask(task["task_id"], (actor["generator_sha256"], donor["generator_sha256"]), encoded,
+                          replayed=source is None)
 
 
 def _reviewed_fault(task, attack, witness):
@@ -171,7 +205,7 @@ def _write(root, path, value):
 
 
 def publish(output_dir, groups, *, allocation, recipe, generators, upstream_version, selection_failures,
-            validate_export=None):
+            validate_export=None, replay_task_ids=()):
     """Publish certified triples as one immutable training export."""
     output_dir = Path(output_dir)
     if output_dir.exists() or output_dir.is_symlink():
@@ -179,6 +213,7 @@ def publish(output_dir, groups, *, allocation, recipe, generators, upstream_vers
     if groups.keys() != {*training_format.PHASES, "development"}:
         raise ValueError("Require exactly the export's three training groups")
     seen = set()
+    pending_replay = set(replay_task_ids)
     generator_pair = generators["actor"], generators["synthetic"]
     with artifacts.publication_directory(output_dir) as root:
         (root / "tasks").mkdir()
@@ -197,10 +232,16 @@ def publish(output_dir, groups, *, allocation, recipe, generators, upstream_vers
                 task_id = task.task_id
                 if type(task_id) is not int or task_id in seen:
                     raise ValueError("Require distinct integer task IDs across all export groups")
+                if task.replayed:
+                    if name != "development" or task_id not in pending_replay:
+                        raise ValueError(f"Replay task {task_id} requires an explicit development allocation")
+                    pending_replay.remove(task_id)
                 seen.add(task_id)
                 path = f"tasks/{task_id}.json"
                 (root / path).write_bytes(task.payload)
                 entries.append(dict(task_id=task_id, path=path, sha256=artifacts.sha256(task.payload)))
+        if pending_replay:
+            raise ValueError("Export is missing explicitly allocated replay tasks")
         digest = _write(root, "manifest.json", manifest)["sha256"]
         if validate_export is not None:
             validate_export(root, digest)

@@ -83,10 +83,12 @@ def _fault(case, observed, expected):
     return dict(input=case["input"], expected=expected, observed=observed)
 
 
-def certify_fault(task, program, proposal, references, verify, directory):
-    """Require passing examples and a named or frozen-menu counterexample."""
-    if set(references) != {"gemma", "qwen"}:
-        raise ValueError("Require both independently qualified references")
+def certify_fault(task, program, proposal, references, verify, directory, *, require_named=False):
+    """Require passing examples and a certified counterexample."""
+    if (not isinstance(references, tuple) or len(references) != 2
+            or any(not isinstance(source, bytes) or not source for source in references)
+            or references[0] == references[1]):
+        raise ValueError("Require two distinct qualified reference programs")
     if attacks._has_announcing_name(tokenize.tokenize(BytesIO(program).readline)):
         raise RejectedProgram("Program name announces a fault")
     examples, menu = task["examples"], task["menu"]
@@ -96,7 +98,7 @@ def certify_fault(task, program, proposal, references, verify, directory):
     if any(result["status"] != "passed" for result in shown[:len(examples)]):
         raise RejectedProgram("Fault program fails a statement example")
     case = dict(index=0, input=proposal["witness_input"], answer="0")
-    named, execution = _measure([(case, source) for source in (*references.values(), program)],
+    named, execution = _measure([(case, source) for source in (*references, program)],
                                 verify, directory / "named")
     evidence += execution
     witnesses = {}
@@ -108,10 +110,12 @@ def certify_fault(task, program, proposal, references, verify, directory):
         if result["status"] == "wrong_answer":
             witnesses["menu"] = _fault(case, result["observed"], case["answer"])
             break
-    if witnesses:
+    if "named" in witnesses or (witnesses and not require_named):
         return witnesses, evidence
     if any(result is None for result in named):
         raise RuntimeError("Verifier could not check the named witness")
+    if require_named:
+        raise RejectedProgram("The editor recipe requires a certified named witness")
     raise RejectedProgram("Fault program has no certified counterexample")
 
 

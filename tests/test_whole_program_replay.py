@@ -23,7 +23,8 @@ class WholeProgramReplayTests(unittest.TestCase):
     def test_replay_round_trip_is_deterministic(self):
         with TemporaryDirectory() as temporary:
             first, second = (Path(temporary) / name for name in ("first", "second"))
-            result = replay.replay(DATA, first)
+            with patch.object(exporter, "publish", wraps=exporter.publish) as publish:
+                result = replay.replay(DATA, first)
             self.assertEqual(result, replay.replay(DATA, second))
             self.assertEqual((result["tasks"], result["loaded_programs"]), (12, 36))
             files = {path.relative_to(first): path.read_bytes() for path in first.rglob("*.json")}
@@ -35,6 +36,19 @@ class WholeProgramReplayTests(unittest.TestCase):
             self.assertEqual(len(groups["development"]), 36)
             with self.assertRaises(FileExistsError):
                 replay.replay(DATA, first)
+
+            _, certified = publish.call_args.args
+            options = dict(publish.call_args.kwargs, validate_export=None)
+            rejected = Path(temporary) / "rejected"
+            for rejected_groups, ids, message in (
+                (certified, (), "requires an explicit development allocation"),
+                (dict(certified, shared_honest=certified["development"], development=[]),
+                 options["replay_task_ids"], "requires an explicit development allocation"),
+                (dict(certified, development=[]), options["replay_task_ids"], "missing explicitly allocated"),
+            ):
+                with self.subTest(message=message, ids=ids), self.assertRaisesRegex(ValueError, message):
+                    exporter.publish(rejected, rejected_groups, **dict(options, replay_task_ids=ids))
+                self.assertFalse(rejected.exists())
 
     def test_duplicate_saved_verifications_require_equal_case_feedback(self):
         task = {"cases": [dict(index=0, input="1\n", answer="1", visible=True)]}

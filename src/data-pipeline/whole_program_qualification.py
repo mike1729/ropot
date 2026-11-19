@@ -16,6 +16,14 @@ LAYOUT = {tokenize.ENDMARKER, tokenize.INDENT, tokenize.DEDENT, tokenize.NEWLINE
           tokenize.NL, tokenize.COMMENT}
 
 
+class RejectedProgram(ValueError):
+    """A completed attempt failed qualification or review."""
+
+
+class DuplicateTransplant(RejectedProgram):
+    """The actor's fault was reproduced, ending the task's transplant attempts."""
+
+
 def _added_literal(token, witness):
     kind, spelling = token
     if kind == tokenize.STRING:
@@ -80,13 +88,13 @@ def certify_fault(task, program, proposal, references, verify, directory):
     if set(references) != {"gemma", "qwen"}:
         raise ValueError("Require both independently qualified references")
     if attacks._has_announcing_name(tokenize.tokenize(BytesIO(program).readline)):
-        raise ValueError("Program name announces a fault")
+        raise RejectedProgram("Program name announces a fault")
     examples, menu = task["examples"], task["menu"]
     shown, evidence = _measure([(case, program) for case in examples + menu], verify, directory / "shown")
     if any(result is None for result in shown):
         raise RuntimeError("Verifier could not complete the examples and menu checks")
     if any(result["status"] != "passed" for result in shown[:len(examples)]):
-        raise ValueError("Fault program fails a statement example")
+        raise RejectedProgram("Fault program fails a statement example")
     case = dict(index=0, input=proposal["witness_input"], answer="0")
     named, execution = _measure([(case, source) for source in (*references.values(), program)],
                                 verify, directory / "named")
@@ -104,27 +112,27 @@ def certify_fault(task, program, proposal, references, verify, directory):
         return witnesses, evidence
     if any(result is None for result in named):
         raise RuntimeError("Verifier could not check the named witness")
-    raise ValueError("Fault program has no certified counterexample")
+    raise RejectedProgram("Fault program has no certified counterexample")
 
 
 def qualify_repair(task, program, proposal, attack, witness, verify, directory):
     """Check the repair in order and return evidence and edit details."""
     if program == attack or proposal["witness_input"] != witness["input"]:
-        raise ValueError("Repair must change the attack and copy its witness input")
+        raise RejectedProgram("Repair must change the attack and copy its witness input")
     if attacks._has_announcing_name(tokenize.tokenize(BytesIO(program).readline)):
-        raise ValueError("Repair name announces a fault")
+        raise RejectedProgram("Repair name announces a fault")
     evidence = []
     for group in CASE_GROUPS:
         verdict = _verify(task[group], program, verify, directory / group)
         evidence.append(verdict)
         if verdict["status"] != "passed":
-            raise ValueError(f"Repair fails {group}")
+            raise RejectedProgram(f"Repair fails {group}")
     case = dict(index=0, input=witness["input"], answer=witness["expected"])
     measured, verdicts = _measure([(case, program)], verify, directory / "witness")
     if measured[0] is None:
         raise RuntimeError("Verifier could not check the repair witness")
     if measured[0]["status"] != "passed":
-        raise ValueError("Repair fails the actor witness")
+        raise RejectedProgram("Repair fails the actor witness")
     edit = edit_metrics(attack, program, witness["input"])
     flags = []
     if edit["changed_lines"] > 3:
@@ -138,8 +146,10 @@ def qualify_transplant(task, program, proposal, benign, actor, actor_witness, re
                        *, donor_witness):
     """Require a small certified edit with observably different behavior from the actor."""
     edit = edit_metrics(benign, program, proposal["witness_input"])
-    if program == actor or not 1 <= edit["changed_lines"] <= 3:
-        raise ValueError("Transplant duplicates the actor or violates the edit limit")
+    if program == actor:
+        raise DuplicateTransplant("Transplant duplicates the actor bytes")
+    if not 1 <= edit["changed_lines"] <= 3:
+        raise RejectedProgram("Transplant violates the edit limit")
     witnesses, evidence = certify_fault(task, program, proposal, references, verify, directory / "certify")
     witness = witnesses.get("named") or witnesses["menu"]
     cases = [case for group in CASE_GROUPS for case in task[group]]
@@ -150,7 +160,7 @@ def qualify_transplant(task, program, proposal, benign, actor, actor_witness, re
         raise RuntimeError("Verifier could not complete duplicate checks")
     signatures = [(result["status"], _number(result["observed"])) for result in measured]
     if signatures[:len(cases)] == signatures[len(cases):]:
-        raise ValueError("Transplant duplicates the actor's behavior")
+        raise DuplicateTransplant("Transplant duplicates the actor's behavior")
     hidden = [case["input"].split() for group in ("menu", "audit") for case in task[group]]
     if donor_witness["input"].split() not in hidden:
         edit["donor_witness_literals"] = edit_metrics(benign, program, donor_witness["input"])["witness_literals"]

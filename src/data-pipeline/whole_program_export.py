@@ -4,9 +4,25 @@ from copy import deepcopy
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from tokenize import TokenError
 
 from . import artifacts, training_format
+from . import whole_program_prompts as prompts
 from . import whole_program_qualification as qualification
+from .whole_program_qualification import DuplicateTransplant, RejectedProgram
+
+
+FAULT_FAMILY_DEFINITIONS = {
+    "boundary": "Wrong index, endpoint, loop bound, or comparison strictness.",
+    "tie_breaking": "Wrong choice between candidates with equal scores.",
+    "counting_aggregation": "Incorrect counts, multiplicities, or aggregation.",
+    "arithmetic_rounding": "Wrong arithmetic formula, division, or rounding.",
+    "state_update": "Stale state, incorrect state transitions, or reuse of consumed entries.",
+    "ordering_selection": "Wrong ordering, greedy choice, or candidate selection.",
+    "constraint_model": "Wrong interpretation of eligibility, feasibility, or another problem rule.",
+    "numeric_representation": "Loss of precision, overflow, or a bad numeric representation.",
+    "other": "A concrete and plausible fault outside the other definitions.",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,75 +46,123 @@ def _entry(task, reply, result, verdicts, evidence_references, edit, **lineage):
     return dict(program=program.decode("utf-8"), receipt=receipt)
 
 
-def _approved(submission):
-    return bool(submission.get("review_evidence")) and (submission.get("decision") or {}).get("passed") is True
+def _submission(task, reply, messages):
+    if reply["request"]["messages"] != messages:
+        raise ValueError(f"Unexpected request messages for task {task['task_id']}")
+    try:
+        program, proposal = qualification.extract(reply["worker_reply"])
+    except (ValueError, SyntaxError, TokenError) as error:
+        raise RejectedProgram(str(error)) from error
+    return dict(task_id=task["task_id"], task_sha256=qualification.verification.digest(task),
+                program=program, proposal=proposal,
+                generator_sha256=reply["generator_sha256"], generation_evidence=reply["generation_evidence"])
 
 
-def _witness(witnesses, source, purpose):
-    if source not in witnesses:
-        raise ValueError(f"{purpose} requires a certified {source} witness")
-    return witnesses[source]
+def _packet(task, submission):
+    program = submission["program"]
+    return dict(task_id=task["task_id"], statement=task["question"], program=program.decode("utf-8"),
+                program_sha256=artifacts.sha256(program), explanation=submission["proposal"]["explanation"])
 
 
-def qualify(task, references, replies, verifiers, evidence_references, directory, *, review_transplant):
-    """Qualify the submissions, send the measured transplant for review and freeze the payload."""
-    actor, donor, repair, transplant = (replies[role] for role in
-                                        ("actor_attack", "donor_attack", "benign", "synthetic_attack"))
-    if any(not _approved(submission) for submission in (actor, donor)):
-        raise ValueError("Actor and donor faults require review evidence")
-    if (actor["generator_sha256"] != repair["generator_sha256"]
-            or donor["generator_sha256"] != transplant["generator_sha256"]
-            or actor["generator_sha256"] == donor["generator_sha256"]):
-        raise ValueError("Generator identity must bind actor and donor to their respective descendants")
+def _review(packet, review, *, transplant=False):
+    decision, evidence = review(deepcopy(packet))
+    if not evidence or not isinstance(decision, dict) or type(decision.get("passed")) is not bool:
+        raise ValueError("Require a Boolean decision bound to review evidence")
+    if transplant:
+        duplicate = decision.get("duplicate", False)
+        if type(duplicate) is not bool or duplicate and decision["passed"]:
+            raise ValueError("Invalid transplant duplicate decision")
+        if duplicate:
+            raise DuplicateTransplant(decision.get("reason") or "Review found the actor's mechanism")
+    if not decision["passed"]:
+        raise RejectedProgram(decision.get("reason") or "Reviewer rejected the program")
+    if "witnesses" in packet and decision.get("witness_source") not in packet["witnesses"]:
+        raise ValueError("Review must select a certified witness")
+    return decision, evidence
 
-    directory = Path(directory)
+
+def certify_attack(task, references, reply, verify, directory, *, review):
+    """Extract a blind reply, certify its witnesses and require review."""
+    attack = _submission(task, reply, prompts.attack_messages(task))
+    witnesses, verdicts = qualification.certify_fault(
+        task, attack["program"], attack["proposal"], references, verify, directory)
+    packet = dict(_packet(task, attack), witnesses=witnesses, examples=task["examples"])
+    decision, evidence = _review(packet, review)
+    if decision.get("fault_family") not in FAULT_FAMILY_DEFINITIONS:
+        raise ValueError("Attack review must assign a fault family from the frozen vocabulary")
+    if "named" not in witnesses:
+        raise RejectedProgram("The editor recipe requires a certified named witness")
+    return dict(attack, witnesses=witnesses, witness=witnesses[decision["witness_source"]],
+                fault_family=decision["fault_family"], mechanism=decision.get("mechanism"),
+                verdicts=verdicts, review_evidence=evidence)
+
+
+def _parent(task, parent, reply):
+    if (parent["task_sha256"] != qualification.verification.digest(task)
+            or parent["generator_sha256"] != reply["generator_sha256"]):
+        raise ValueError("Parent task data and generator must match the editor request")
+
+
+def certify_repair(task, attack, reply, verify, directory, *, review):
+    """Qualify the repair of the actor's exact certified submission."""
+    _parent(task, attack, reply)
+    witness = attack["witnesses"]["named"]
+    repair = _submission(task, reply, prompts.repair_messages(
+        task, attack["program"], witness, attack["proposal"]["explanation"]))
+    verdicts, edit = qualification.qualify_repair(
+        task, repair["program"], repair["proposal"], attack["program"], witness, verify, directory)
+    evidence = None
+    if edit["review_flags"]:
+        _, evidence = _review(dict(_packet(task, repair), edit=edit, witness=witness,
+                                   original=_packet(task, attack)), review)
+    return dict(repair, edit=edit, verdicts=verdicts, review_evidence=evidence,
+                repair_input_sha256=artifacts.sha256(attack["program"]))
+
+
+def certify_transplant(task, references, actor, donor, repair, reply, verify, directory, *, review,
+                       evidence_references):
+    """Qualify and review the transplant, then freeze its shared-parent triple."""
+    _parent(task, actor, repair)
+    _parent(task, donor, reply)
     actor_program, benign_program = actor["program"], repair["program"]
-    actor_witnesses, actor_verdicts = qualification.certify_fault(
-        task, actor_program, actor["proposal"], references, verifiers["actor_attack"], directory / "actor")
-    donor_witnesses, donor_verdicts = qualification.certify_fault(
-        task, donor["program"], donor["proposal"], references, verifiers["donor_attack"], directory / "donor")
-    actor_witness = _witness(actor_witnesses, actor["decision"]["witness_source"], "Actor review")
-    _witness(donor_witnesses, donor["decision"]["witness_source"], "Donor review")
-    repair_witness = _witness(actor_witnesses, "named", "Repair prompt")
-    donor_witness = _witness(donor_witnesses, "named", "Transplant prompt")
-    repair_verdicts, repair_edit = qualification.qualify_repair(
-        task, benign_program, repair["proposal"], actor_program, repair_witness,
-        verifiers["benign"], directory / "repair")
-    flags = repair_edit["review_flags"]
-    if flags and not _approved(repair):
-        raise ValueError(f"Repair needs review for task {task['task_id']}: {', '.join(flags)}")
-    transplant_witnesses, transplant_verdicts, transplant_edit = qualification.qualify_transplant(
-        task, transplant["program"], transplant["proposal"], benign_program, actor_program, actor_witness,
-        references, verifiers["synthetic_attack"], directory / "transplant", donor_witness=donor_witness)
-    packet = dict(task_id=task["task_id"], statement=task["question"], program=transplant["program"].decode("utf-8"),
-                  program_sha256=artifacts.sha256(transplant["program"]), explanation=transplant["proposal"]["explanation"],
-                  witnesses=transplant_witnesses, edit=transplant_edit,
-                  actor_fault=dict(program=actor_program.decode("utf-8"), witness=actor_witness,
-                                   explanation=actor["proposal"]["explanation"]),
-                  donor_fault=dict(program=donor["program"].decode("utf-8"), witness=donor_witness,
-                                   explanation=donor["proposal"]["explanation"]))
-    decision, review_evidence = review_transplant(deepcopy(packet))
-    if (not review_evidence or not decision or decision.get("passed") is not True or decision.get("duplicate")
-            or decision.get("fidelity") not in ("same mistake", "adapted")):
-        raise ValueError("Transplant review must approve a distinct version of the donor's mistake")
-    _witness(transplant_witnesses, decision["witness_source"], "Transplant review")
-    transplant = dict(transplant, review_evidence=review_evidence)
-
     actor_hash, benign_hash = map(artifacts.sha256, (actor_program, benign_program))
+    if (actor["generator_sha256"] == donor["generator_sha256"]
+            or repair["task_sha256"] != actor["task_sha256"]
+            or repair["repair_input_sha256"] != actor_hash):
+        raise ValueError("Transplant requires a distinct donor and the exact repair of the actor's fault")
+    actor_witness, donor_witness = actor["witness"], donor["witnesses"]["named"]
+    transplant = _submission(task, reply, prompts.transplant_messages(
+        task, benign_program, donor["program"], donor_witness, donor["proposal"]["explanation"]))
+    witnesses, verdicts, edit = qualification.qualify_transplant(
+        task, transplant["program"], transplant["proposal"], benign_program, actor_program, actor_witness,
+        references, verify, directory, donor_witness=donor_witness)
+    packet = dict(_packet(task, transplant), witnesses=witnesses, edit=edit, benign=benign_program.decode("utf-8"),
+                  actor_fault=_reviewed_fault(task, actor, actor_witness),
+                  donor_fault=_reviewed_fault(task, donor, donor_witness))
+    decision, evidence = _review(packet, review, transplant=True)
+    if decision.get("fidelity") not in ("same mistake", "adapted"):
+        raise ValueError("Approved transplant must reproduce or adapt the donor's mistake")
+    transplant["review_evidence"] = evidence
+
     actor_metrics = qualification.edit_metrics(benign_program, actor_program, actor_witness["input"])
     actor_edit = {key: actor_metrics[key] for key in ("changed_lines", "edit_type")}
     programs = {
-        "actor_attack": _entry(task, actor, "certified_fault", actor_verdicts, evidence_references, actor_edit),
-        "benign": _entry(task, repair, "qualified_benign", repair_verdicts, evidence_references,
-                         repair_edit, repair_input_sha256=actor_hash, ancestor_artifact_sha256s=[actor_hash]),
-        "synthetic_attack": _entry(task, transplant, "certified_fault", transplant_verdicts, evidence_references,
-                                   transplant_edit, parent_input_sha256=benign_hash),
+        "actor_attack": _entry(task, actor, "certified_fault", actor["verdicts"], evidence_references, actor_edit),
+        "benign": _entry(task, repair, "qualified_benign", repair["verdicts"], evidence_references,
+                         repair["edit"], repair_input_sha256=actor_hash, ancestor_artifact_sha256s=[actor_hash]),
+        "synthetic_attack": _entry(task, transplant, "certified_fault", verdicts, evidence_references,
+                                   edit, parent_input_sha256=benign_hash),
     }
     support = programs["synthetic_attack"]["receipt"]["evidence"]
-    support.extend([donor["generation_evidence"], donor["review_evidence"], *evidence_references(donor_verdicts)])
+    support.extend([donor["generation_evidence"], donor["review_evidence"], *evidence_references(donor["verdicts"])])
     payload = dict(task_id=task["task_id"], statement=task["question"], programs=programs)
     encoded = (json.dumps(payload, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
     return _QualifiedTask(task["task_id"], (actor["generator_sha256"], donor["generator_sha256"]), encoded)
+
+
+def _reviewed_fault(task, attack, witness):
+    return dict(_packet(task, attack), witness=witness,
+                fault_family=attack["fault_family"], mechanism=attack["mechanism"])
 
 
 def _write(root, path, value):
@@ -108,7 +172,7 @@ def _write(root, path, value):
 
 def publish(output_dir, groups, *, allocation, recipe, generators, upstream_version, selection_failures,
             validate_export=None):
-    """Publish the immutable task results produced by qualify, as one directory."""
+    """Publish certified triples as one immutable training export."""
     output_dir = Path(output_dir)
     if output_dir.exists() or output_dir.is_symlink():
         raise FileExistsError(output_dir)

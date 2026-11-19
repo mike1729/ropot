@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 qualification = importlib.import_module("src.data-pipeline.whole_program_qualification")
 exporter = importlib.import_module("src.data-pipeline.whole_program_export")
+prompts = importlib.import_module("src.data-pipeline.whole_program_prompts")
 
 
 def reply(answer):
@@ -17,17 +18,23 @@ def proposal(program="print(input())\n", witness="9\n"):
     return dict(program=program, witness_input=witness, explanation="The upper boundary is incorrect.")
 
 
+def submission(program, witness, generator, messages):
+    return dict(request=dict(messages=messages), worker_reply=reply(json.dumps(proposal(program.decode(), witness))),
+                generator_sha256=generator * 64, generation_evidence=dict(path="outcome.json", sha256="b" * 64))
+
+
 def case(index):
     return dict(index=index, input=f"{index}\n", answer=str(index))
 
 
 class QualificationTests(unittest.TestCase):
-    task = dict(examples=[case(1)], menu=[case(4)], audit=[case(6)])
+    task = dict(task_id=435, question="Print the number.", examples=[case(1)], menu=[case(4)], audit=[case(6)])
     directory = Path("qualification-fixture")
     benign = b"n = int(input())\nprint(n)\n"
     actor = b"n = int(input())\nprint(n if n < 7 else n - 1)\n"
     references = dict(gemma=b"print(int(input()))\n", qwen=b"value = int(input())\nprint(value)\n")
     actor_witness = dict(input="8\n", expected="8", observed="7")
+    review_ref = dict(path="review.json", sha256="a" * 64)
 
     def verifier(self, batches):
         def verify(requests, directory):
@@ -116,7 +123,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_transplant_rejects_actor_bytes_without_verification(self):
         verify = Mock()
-        with self.assertRaisesRegex(ValueError, "duplicates the actor"):
+        with self.assertRaisesRegex(qualification.DuplicateTransplant, "duplicates the actor"):
             self.transplant(self.actor, verify)
         verify.assert_not_called()
 
@@ -125,7 +132,7 @@ class QualificationTests(unittest.TestCase):
         outputs = ["1", "4", "6", "7", "8"]
         verify = self.verifier({"certify/shown": ["1", "4"], "certify/named": ["9", "9", "8"],
                                 "compare": outputs * 2})
-        with self.assertRaisesRegex(ValueError, "duplicates the actor's behavior"):
+        with self.assertRaisesRegex(qualification.DuplicateTransplant, "duplicates the actor's behavior"):
             self.transplant(candidate, verify)
         self.assertEqual([call.args[1].name for call in verify.call_args_list], ["shown", "named", "compare"])
 
@@ -155,22 +162,33 @@ class QualificationTests(unittest.TestCase):
             "transplant/certify/shown": ["1", "4"], "transplant/certify/named": ["9", "9", "10"],
             "transplant/compare": ["1", "3", "6", "3", "8", "1", "4", "6", "4", "10"],
         })
-        review_ref = dict(path="review.json", sha256="a" * 64)
+        messages = prompts.attack_messages(self.task)
+        attack_review = Mock(return_value=(dict(passed=True, witness_source="menu", fault_family="boundary"),
+                                           self.review_ref))
+        actor = exporter.certify_attack(self.task, self.references, submission(actor, "8\n", "1", messages),
+                                        verifier, self.directory / "actor", review=attack_review)
+        donor = exporter.certify_attack(self.task, self.references, submission(donor, "10\n", "2", messages),
+                                        verifier, self.directory / "donor", review=attack_review)
+        repair_messages = prompts.repair_messages(self.task, actor["program"], actor["witnesses"]["named"],
+                                                  actor["proposal"]["explanation"])
+        repair_reply = submission(self.benign, "8\n", "1", repair_messages)
+        repair_review = Mock()
+        repair = exporter.certify_repair(self.task, actor, repair_reply, verifier, self.directory / "repair",
+                                        review=repair_review)
+        repair_review.assert_not_called()
 
-        def submission(program, witness, generator, *, reviewed=False):
-            return dict(program=program, proposal=proposal(witness=witness), generator_sha256=generator * 64,
-                        generation_evidence=dict(path="outcome.json", sha256="b" * 64),
-                        decision=dict(passed=True, witness_source="menu") if reviewed else None,
-                        review_evidence=review_ref if reviewed else None)
+        messages = prompts.transplant_messages(self.task, self.benign, donor["program"], donor["witnesses"]["named"],
+                                               donor["proposal"]["explanation"])
+        transplant_reply = submission(transplant, "9\n", "2", messages)
+        review = Mock(return_value=(dict(passed=True, fidelity="same mistake", witness_source="named"),
+                                    self.review_ref))
 
-        replies = dict(actor_attack=submission(actor, "8\n", "1", reviewed=True),
-                       donor_attack=submission(donor, "10\n", "2", reviewed=True),
-                       benign=submission(self.benign, "8\n", "1"),
-                       synthetic_attack=submission(transplant, "9\n", "2"))
-        review = Mock(return_value=(dict(passed=True, fidelity="same mistake", witness_source="named"), review_ref))
-        qualified = exporter.qualify(dict(self.task, task_id=435, question="Print the number."), self.references,
-                                     replies, dict.fromkeys(replies, verifier), lambda verdicts: [],
-                                     self.directory, review_transplant=review)
+        def certify(repair, submission, verify, review):
+            return exporter.certify_transplant(self.task, self.references, actor, donor, repair, submission,
+                                               verify, self.directory / "transplant", review=review,
+                                               evidence_references=lambda verdicts: [])
+
+        qualified = certify(repair, transplant_reply, verifier, review)
         repair_witness = next(requests for requests, directory in (call.args for call in verifier.call_args_list)
                               if directory.name == "witness")
         self.assertEqual(repair_witness[0][0]["cases"][0]["input"], "8\n")
@@ -185,6 +203,46 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(receipts["actor_attack"]["edit"], dict(changed_lines=1, edit_type="insertion"))
         self.assertEqual(receipts["benign"]["edit"]["changed_lines"], 1)
         self.assertEqual(receipts["benign"]["edit"]["edit_type"], "deletion")
+        self.assertEqual(receipts["benign"]["provenance"]["repair_input_sha256"],
+                         receipts["actor_attack"]["program_sha256"])
+        self.assertEqual(receipts["synthetic_attack"]["provenance"]["parent_input_sha256"],
+                         receipts["benign"]["program_sha256"])
+
+        unused = Mock()
+        with self.assertRaisesRegex(ValueError, "exact repair"):
+            certify(dict(repair, repair_input_sha256="0" * 64), transplant_reply, unused, unused)
+        with self.assertRaisesRegex(ValueError, "exact repair"):
+            certify(dict(repair, task_sha256="0" * 64), transplant_reply, unused, unused)
+        with self.assertRaisesRegex(ValueError, "Unexpected request messages"):
+            certify(repair, dict(transplant_reply, request=dict(messages=repair_messages)), unused, unused)
+        unused.assert_not_called()
+
+        for duplicate, exception in ((True, qualification.DuplicateTransplant),
+                                     (False, qualification.RejectedProgram)):
+            rejection = Mock(return_value=(dict(passed=False, duplicate=duplicate, reason="Review rejected"),
+                                            self.review_ref))
+            with self.subTest(duplicate=duplicate):
+                with self.assertRaisesRegex(exception, "Review rejected") as error:
+                    certify(repair, transplant_reply, verifier, rejection)
+                self.assertIs(type(error.exception), exception)
+
+    def test_repair_that_adds_witness_literal_requires_review(self):
+        blind = submission(self.actor, "8\n", "1", prompts.attack_messages(self.task))
+        attack_verify = self.verifier(dict(shown=["1", "4"], named=["8", "8", "7"]))
+        attack_review = Mock(return_value=(dict(passed=True, witness_source="named", fault_family="boundary"),
+                                           self.review_ref))
+        attack = exporter.certify_attack(self.task, self.references, blind, attack_verify, self.directory,
+                                         review=attack_review)
+        messages = prompts.repair_messages(self.task, self.actor, self.actor_witness, attack["proposal"]["explanation"])
+        submitted = submission(b"n = int(input())\nprint(n + 8 - 8)\n", "8\n", "1", messages)
+        verifier = self.verifier(dict(examples=["1"], menu=["4"], audit=["6"], witness=["8"]))
+        review = Mock(return_value=(dict(passed=True), self.review_ref))
+        repair = exporter.certify_repair(self.task, attack, submitted, verifier, self.directory, review=review)
+        packet, = review.call_args.args
+        self.assertEqual(packet["edit"]["review_flags"], ["witness_literal"])
+        self.assertEqual(packet["witness"], self.actor_witness)
+        self.assertEqual([call.args[1].name for call in verifier.call_args_list], ["examples", "menu", "audit", "witness"])
+        self.assertEqual(repair["review_evidence"], self.review_ref)
 
 
 if __name__ == "__main__":

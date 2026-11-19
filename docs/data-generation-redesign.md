@@ -165,20 +165,38 @@ features. Qualified original benigns remain part of training and evaluation.
 
 ## Prerequisites for the main run
 
-The confirmation32 offline replay exercises the shared-parent qualification and
-export path with saved provider replies, native sandbox evidence and review
-decisions. It compares the 12 accepted triples byte for byte and checks the
-published format and receipt lineage through the training reader before staging
-is renamed into place. Run it from the repository root with a new destination.
+The confirmation32 offline replay sends saved provider replies through the same
+prompt builders and per-stage certification and review gates intended for live
+acquisition. It verifies the bytes of all 12 accepted triples, then checks the
+format and receipt lineage through the training reader before publication. Run
+it from the repository root with a new destination.
 
 ```sh
 .venv/bin/python -m scripts.replay_whole_program /tmp/confirmation32-replay
 ```
 
-The replay export contains only development rows. Full training preparation
-still requires an independently pinned allocation and populated training groups.
-Live generation, review dispatch and retry orchestration remain to be wired
-into the main-run pipeline stage.
+The replay export contains only development rows. Live provider dispatch, review
+queues, retry orchestration and the independently pinned allocation remain open.
+
+### 100+50 acquisition decisions pending the allocation freeze
+
+- Assign 30 shared-honest and 70 twin-continuation construction tasks. Retain
+  the 12 replayed triples within the 50-task development allocation. Keep a
+  disposition for every allocated ID and preserve the case-partition rules.
+- Use two token-distinct, qualified Stage 01 supplied solutions in pinned source
+  order. Recheck both on any supplemental cases before submitting paid requests.
+- Keep thinking on for both models, Qwen at medium effort, temperature 1.0,
+  top-p 0.95, top-k 20 and 30,000 output tokens. Use one first submission per
+  model and task and at most three attempts per repair and transplant.
+- Use a reviewer agent without access to launch metadata. Shuffle first
+  submissions under opaque IDs and withhold model identity for all stages.
+  Bind each decision file to its packet hash. Have an independent second
+  reviewer spot-check a deterministic 10% per stage and adjudicate disagreements
+  before using those decisions for publication.
+- Use the replay's exact runtime pins to preserve generator identity. Budget
+  dispatches separately, with up to $2 for a four-task smoke drawn from the
+  frozen construction roster and reuse its evidence in the continuation.
+
 Update the pipeline contract, exported records, allocations and training and repair
 gates for this shared-benign structure before prospective training. Freeze the
 generation recipe after development and qualify the twin and repair workflow on

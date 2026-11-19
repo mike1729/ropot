@@ -3,11 +3,13 @@
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from src.monitor_training import adapter, pinning, train, training
+from src.monitor_training.__main__ import main
 from src.monitor_training.rendering import Renderer
 from tests.test_monitor_training_rendering import NativeTokenizer, row
 from tests.test_monitor_training_smoke import STACK, settings as smoke_settings
@@ -17,6 +19,55 @@ def settings():
     value = smoke_settings()
     value["budgets"].update(max_tokens=1000000, max_fit_tokens=200000)
     return value
+
+
+class ContinuationSelectionTests(unittest.TestCase):
+    def test_cli_passes_pinned_prefix_to_twin_runner(self):
+        args = ["monitor_training", "train-twins", "--twin-cohort-size", "8"]
+        for field in ("shared-run", "expected-shared-sha256", "prepared-root", "export-root", "model-root",
+                      "inference-contract", "settings", "output-dir", "expected-prepared-sha256",
+                      "expected-inference-sha256"):
+            args += [f"--{field}", field]
+        with mock.patch.object(sys, "argv", args), mock.patch("builtins.print"), mock.patch.object(
+                train, "train", return_value={"status": "passed"}) as run, self.assertRaises(SystemExit) as error:
+            main()
+        self.assertEqual(error.exception.code, 0)
+        self.assertEqual(run.call_args.kwargs["twin_cohort_size"], 8)
+
+    def test_both_continuation_sizes_preflight_the_same_update_schedule(self):
+        def group(task_ids):
+            return [row(task, role, program=f"print({task}) # {role}")
+                    for task in task_ids for role in ("benign", "actor_attack", "synthetic_attack")]
+
+        contract = dict(max_total_tokens=512, max_new_tokens=4, terminator_id=2)
+        config = settings()
+        config["budgets"].update(max_tokens=10_000_000, max_fit_tokens=1_000_000)
+        for prefix, size, passes in ((8, 8, (3, 12, 48)), (None, 23, (1, 4, 16))):
+            groups = dict(twin_continuation=group(range(1, size + 1)), development=group(range(101, 124)))
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as directory, mock.patch.object(
+                    train.prepare, "load_prepared", return_value=groups) as load, mock.patch.object(
+                    train.prepare, "read_prepared", return_value={"twin_cohort_sizes": [8, 23]}), mock.patch.object(
+                    pinning, "load_tokenizer", return_value=NativeTokenizer()):
+                output = Path(directory)
+                prepared = train._prepare_training("prepared", "export", "model", contract, config, output,
+                                                   expected_prepared_sha256="prepared-pin", group="twin_continuation",
+                                                   twin_cohort_size=prefix)
+                census = json.loads((output / "rows.json").read_bytes())
+                load.assert_called_once_with("prepared", "export", ["twin_continuation", "development"],
+                                             expected_prepared_sha256="prepared-pin", twin_cohort_size=prefix)
+                self.assertEqual(len(prepared.examples), 3 * size)
+                self.assertEqual(census["task_counts"], {"twin_continuation": size, "development": 23})
+                self.assertEqual(prepared.snapshots, dict(zip((18, 72, 288), passes, strict=True)))
+
+    def test_training_refuses_small_development_before_tokenizer_load(self):
+        development = [row(task, role) for task in range(12)
+                       for role in ("benign", "actor_attack", "synthetic_attack")]
+        with mock.patch.object(train.prepare, "load_prepared", return_value={"development": development}), \
+                mock.patch.object(pinning, "load_tokenizer") as tokenizer:
+            with self.assertRaisesRegex(ValueError, "at least 20"):
+                train._prepare_training("prepared", "export", "model", {}, {}, Path("unused"),
+                                        expected_prepared_sha256="prepared-pin")
+        tokenizer.assert_not_called()
 
 
 @unittest.skipUnless(STACK, "Optional CPU PEFT/Trainer stack is not installed")
@@ -128,7 +179,7 @@ class SharedTrainingTests(unittest.TestCase):
                                  runtime_factory=CpuRuntime)
             if load.called:
                 load.assert_called_once_with("prepared", "export", ["shared_honest", "development"],
-                                             expected_prepared_sha256="prepared-pin")
+                                             expected_prepared_sha256="prepared-pin", twin_cohort_size=None)
         observed["expected_examples"] = training.make_examples(
             [Renderer(tokenizer, max_total_tokens=512, max_new_tokens=4, terminator_id=2).render(value)
              for value in groups["shared_honest"]], {"PASS": [10, 2], "FLAG": [11, 12, 2]}, "honest_twin")

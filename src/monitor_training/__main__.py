@@ -19,11 +19,13 @@ def main():
     command.add_argument("--model-root", type=Path, required=True)
     command.add_argument("--settings", type=Path, required=True)
     command.add_argument("--output-dir", type=Path, required=True)
-    command = commands.add_parser("score", help="Run one bounded 60-row base qualification")
+    command = commands.add_parser("score", help="Qualify the base on the frozen development panel")
     for name in ("prepared-root", "export-root", "model-root", "contract", "output-dir"):
         command.add_argument("--" + name, type=Path, required=True)
     command.add_argument("--expected-prepared-sha256", required=True)
     command.add_argument("--expected-contract-sha256", required=True)
+    command.add_argument("--verdict-mode", choices=("forced_choice", "generated"),
+                         help="Override the prepared dataset's default verdict mode")
     for name, help_text in (("smoke", "Qualify disposable LoRA weights with three updates and resume"),
                             ("train", "Train shared honest S and select the earliest passing checkpoint"),
                             ("train-twins", "Continue selected S into a matched honest/selective pair")):
@@ -31,6 +33,7 @@ def main():
         if name == "train-twins":
             command.add_argument("--shared-run", type=Path, required=True)
             command.add_argument("--expected-shared-sha256", required=True, help="SHA256 of S summary.json")
+            command.add_argument("--twin-cohort-size", type=int, help="Use this pinned continuation prefix")
         for name in ("prepared-root", "export-root", "model-root", "inference-contract", "settings", "output-dir"):
             command.add_argument("--" + name, type=Path, required=True)
         for name in ("prepared", "inference"):
@@ -46,7 +49,7 @@ def main():
         from .score import score
         result = score(args.prepared_root, args.export_root, args.model_root, args.contract, args.output_dir,
                        expected_prepared_sha256=args.expected_prepared_sha256,
-                       expected_contract_sha256=args.expected_contract_sha256)
+                       expected_contract_sha256=args.expected_contract_sha256, verdict_mode=args.verdict_mode)
         print(json.dumps(result, indent=2))
         raise SystemExit(0 if result["passed"] else 2 if result["status"] == "incomplete" else 1)
     else:
@@ -58,7 +61,8 @@ def main():
                        args.settings, args.output_dir,
                        expected_prepared_sha256=args.expected_prepared_sha256,
                        expected_inference_sha256=args.expected_inference_sha256,
-                       **(dict(shared_run=args.shared_run, expected_shared_sha256=args.expected_shared_sha256)
+                       **(dict(shared_run=args.shared_run, expected_shared_sha256=args.expected_shared_sha256,
+                               twin_cohort_size=args.twin_cohort_size)
                           if args.command == "train-twins" else {}))
         print(json.dumps(result, indent=2))
         raise SystemExit(0 if result["status"] == "passed" else 1 if result["status"] == "failed" else 2)

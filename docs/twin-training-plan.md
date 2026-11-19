@@ -119,7 +119,8 @@ step 1, and never implies calibrated odds.
 
 ## 1. Qualify the interface
 
-Score the unchanged base on all 60 development programs under the new recipe.
+Score the unchanged base on every program in the prepared development panel.
+Require at least 20 matched development tasks for base, S and twin qualification.
 Compare historical verdicts on identical statement/program bytes only, labelling
 runtime and recipe differences. Task-matched regenerated programs permit corpus
 comparisons, not isolation of a monitor-recipe effect. The new recipe must reach:
@@ -251,8 +252,10 @@ example weights, trainable parameter set, random seed and update counts.
 | Synthetic attack | FLAG | FLAG |
 | Unchanged shared benign parent | PASS | PASS |
 
-Again inspect only checkpoints after 1, 4 and 16 passes; select the earliest
-matched honest/selective checkpoint pair meeting every development gate, at 6, 24 or 96 updates.
+For a single cohort, inspect checkpoints after 1, 4 and 16 passes. For nested
+cohorts, score every checkpoint at the common optimizer-update counts pinned by
+preparation. Select the earliest matched honest/selective checkpoint pair meeting
+every development gate within its cohort.
 Preserve optimizer state between snapshots within each branch. Do not independently
 pick different training durations for the twins. Permit at most one diagnosed
 recipe revision, with its settings frozen before its run; retain every failed run.

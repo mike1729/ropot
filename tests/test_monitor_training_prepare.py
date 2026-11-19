@@ -194,6 +194,7 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
         export, output, record, digest = self.prepare_fixture()
         self.assertEqual(record["groups"], self.groups)
         self.assertEqual(record["twin_cohort_sizes"], [8, 28])
+        self.assertEqual(record["twin_checkpoint_updates"], [42, 168, 672])
         groups = ["twin_continuation", "development"]
         full = prepare.load_prepared(output, export, groups, expected_prepared_sha256=digest)
         small = prepare.load_prepared(output, export, groups, expected_prepared_sha256=digest, twin_cohort_size=8)
@@ -219,6 +220,8 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
                 export, output, record, digest = self.prepare_fixture(f"minimum-{full_size}")
                 self.assertEqual(record["groups"], self.groups)
                 self.assertEqual(record["twin_cohort_sizes"], [8, full_size])
+                self.assertEqual(record["twin_checkpoint_updates"],
+                                 [18, 72, 288] if full_size == 23 else [30, 120, 480])
                 requested = ["twin_continuation", "development"]
                 full = prepare.load_prepared(output, export, requested, expected_prepared_sha256=digest)
                 for size in (8, full_size):

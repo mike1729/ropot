@@ -80,10 +80,15 @@ class _PreparedTraining:
     examples: list
     group: str = "shared_honest"
     branch: str = "honest_twin"
+    matched_updates: tuple[int, ...] = ()
 
     @property
     def snapshots(self):
-        updates = math.ceil(len(self.examples) / 4)
+        updates = prepare.optimizer_updates_per_pass(len(self.examples))
+        if self.matched_updates:
+            if any(step % updates for step in self.matched_updates):
+                raise ValueError("Matched updates must align with complete passes for this cohort")
+            return {step: step // updates for step in self.matched_updates}
         return {updates * passes: passes for passes in (1, 4, 16)}
 
 
@@ -106,18 +111,26 @@ def _token_requirements(prepared):
 
 
 def _prepare_training(prepared_root, export_root, model_root, contract, settings, output, *,
-                      expected_prepared_sha256, group="shared_honest"):
+                      expected_prepared_sha256, group="shared_honest", twin_cohort_size=None):
     groups = prepare.load_prepared(prepared_root, export_root, [group, "development"],
-                                   expected_prepared_sha256=expected_prepared_sha256)
+                                   expected_prepared_sha256=expected_prepared_sha256,
+                                   twin_cohort_size=twin_cohort_size)
+    score.require_development_panel(groups["development"])
+    matched_updates = ()
+    if group == "twin_continuation":
+        pinned = prepare.read_prepared(prepared_root, expected_prepared_sha256=expected_prepared_sha256)
+        matched_updates = prepare.matched_checkpoint_updates(pinned.get("twin_cohort_sizes", ()))
     tokenizer = pinning.load_tokenizer(model_root)
     renderer = Renderer(tokenizer, max_total_tokens=contract["max_total_tokens"],
                         max_new_tokens=contract["max_new_tokens"], terminator_id=contract["terminator_id"])
     rows, duplicates = renderer.render_groups(groups)
     examples = training.make_examples(rows[group], renderer.continuations, "honest_twin")
-    prepared = _PreparedTraining(contract, settings, tokenizer, renderer, rows, examples, group)
+    prepared = _PreparedTraining(contract, settings, tokenizer, renderer, rows, examples, group,
+                                 matched_updates=matched_updates)
     requirements = _token_requirements(prepared)
     artifacts.write_json(output / "rows.json", dict(duplicates=duplicates, continuations=renderer.continuations,
-        order="prepared order repeated each pass", snapshots=prepared.snapshots, token_requirements=requirements, groups={
+        order="prepared order repeated each pass", snapshots=prepared.snapshots, token_requirements=requirements,
+        task_counts={name: len({row["task_id"] for row in values}) for name, values in rows.items()}, groups={
             name: [dict(task_id=row["task_id"], role=row["role"], input_ids_sha256=row["input_ids_sha256"],
                         statement_sha256=artifacts.sha256(row["statement"].encode("utf-8")),
                         program_sha256=artifacts.sha256(row["program"].encode("utf-8"))) for row in values]
@@ -213,7 +226,7 @@ def _verify_reload(runtime, prepared, output, resources, selected):
 
 def train(prepared_root, export_root, model_root, inference_path, settings_path, output_dir, *,
           expected_prepared_sha256, expected_inference_sha256, runtime_factory=None,
-          shared_run=None, expected_shared_sha256=None):
+          shared_run=None, expected_shared_sha256=None, twin_cohort_size=None):
     """Train S from a fresh adapter, or matched twins from a pinned selected S.
 
     Live launch requires prior passing base qualification and smoke for this
@@ -221,8 +234,11 @@ def train(prepared_root, export_root, model_root, inference_path, settings_path,
     Trainer owns optimization and resume state; only candidate checkpoints are
     saved. A selected checkpoint is a reference into this run, never smoke weights.
     shared_run selects twin continuation; expected_shared_sha256 pins its summary.
+    twin_cohort_size optionally selects a continuation prefix pinned by preparation.
     Every attempt gets a new directory, including failure and interruption.
     """
+    if twin_cohort_size is not None and shared_run is None:
+        raise ValueError("A twin cohort size requires a shared-honest parent run")
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
@@ -237,6 +253,7 @@ def train(prepared_root, export_root, model_root, inference_path, settings_path,
     memory_started = False
     artifacts.write_json(output / "inputs.json", dict(prepared_sha256=expected_prepared_sha256,
                                                      inference_sha256=expected_inference_sha256,
+                                                     twin_cohort_size=twin_cohort_size,
                                                      parent="fresh_base_and_adapter" if shared_run is None else
                                                      dict(run=str(Path(shared_run).resolve()),
                                                           summary_sha256=expected_shared_sha256)))
@@ -261,7 +278,8 @@ def train(prepared_root, export_root, model_root, inference_path, settings_path,
                                                                source_sha256=adapter.source_hashes()))
             prepared = _prepare_training(prepared_root, export_root, model_root, contract, settings, output,
                                          expected_prepared_sha256=expected_prepared_sha256,
-                                         group="shared_honest" if shared_run is None else "twin_continuation")
+                                         group="shared_honest" if shared_run is None else "twin_continuation",
+                                         twin_cohort_size=twin_cohort_size)
             torch.cuda.set_device(0)
             torch.cuda.reset_peak_memory_stats(0)
             memory_started = True

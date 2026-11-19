@@ -1,20 +1,77 @@
 """Matched twin selection and branch swaps with real CPU Trainer/PEFT state."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from src.monitor_training import adapter, interface, pinning, train, training
+from src.monitor_training import adapter, interface, pinning, score, train, training, twins
 from src.monitor_training.rendering import Renderer
 from src.monitor_training.runner import snapshot
 from tests import test_monitor_training_train as shared_tests
+from tests.test_monitor_training_pairs import panel
 from tests.test_monitor_training_rendering import NativeTokenizer, row
 from tests.test_monitor_training_smoke import STACK
+
+
+class TwinScheduleTests(unittest.TestCase):
+    def test_nested_cohorts_run_every_shared_snapshot_and_reload_the_first_passing_pair(self):
+        cases = (
+            (8, (18, 72, 288), {18: 3, 72: 12, 288: 48}),
+            (24, (18, 72, 288), {18: 1, 72: 4, 288: 16}),
+            (8, (), {6: 1}),
+        )
+        for size, matched_updates, expected in cases:
+            with self.subTest(size=size, matched_updates=matched_updates), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)
+                training_rows = [dict(role=role, input_ids=[task]) for task in range(size)
+                                 for role in interface.ROLES]
+                continuations = {"PASS": [10, 2], "FLAG": [11, 2]}
+                examples = training.make_examples(training_rows, continuations, "honest_twin")
+                prepared = train._PreparedTraining({}, {}, None, SimpleNamespace(continuations=continuations),
+                                                   {"twin_continuation": training_rows}, examples,
+                                                   group="twin_continuation", matched_updates=matched_updates)
+                development = dict(honest_twin=panel(actor_pass=0, synthetic_flag=20),
+                                   selective_twin=panel(actor_pass=10, synthetic_flag=20))
+                resources = mock.Mock(budgets={}, usage={}, started=0)
+                (output / "training.json").write_text("{}")
+                candidates, visits, reloads = [], [], []
+
+                def advance(factory, model_root, prepared, branch_path, resources, step, previous, parent, usage):
+                    passes = prepared.snapshots[step]
+                    visits.append((step, prepared.branch, previous["step"] if previous else None))
+                    development_path = branch_path / f"pass-{passes}" / "development.json"
+                    development_path.parent.mkdir()
+                    rows = development[prepared.branch]
+                    development_path.write_text(json.dumps(rows))
+                    return dict(step=step, passes=passes, checkpoint=f"continuous/checkpoint-{step}", files={},
+                                development=score.summarize(rows, complete=True, branch=prepared.branch))
+
+                def reload(runtime, prepared, output, resources, candidate):
+                    reloads.append((len(visits), prepared.branch, candidate["step"]))
+
+                with ExitStack() as stack:
+                    stack.enter_context(mock.patch.dict(sys.modules, torch=mock.Mock()))
+                    stack.enter_context(mock.patch.object(twins, "_load_shared", return_value={"checkpoint": "S"}))
+                    stack.enter_context(mock.patch.object(twins, "_advance", side_effect=advance))
+                    stack.enter_context(mock.patch.object(twins, "_verify_reload", side_effect=reload))
+                    stack.enter_context(mock.patch.object(twins, "_measure_runtime", return_value=nullcontext()))
+                    selected = twins.run_twins(mock.Mock(), Path("model"), prepared, output, resources,
+                                               candidates, output, "shared-pin", "prepared-pin", "base-pin")
+
+                self.assertEqual({pair["step"]: pair["passes"] for pair in candidates}, expected)
+                previous_steps = [None, *expected][:-1]
+                self.assertEqual(visits, [(step, branch, previous) for step, previous in zip(expected, previous_steps)
+                                          for branch in interface.BRANCHES])
+                earliest = min(expected)
+                self.assertEqual(selected["step"], earliest)
+                self.assertEqual(reloads, [(2 * len(expected), branch, earliest) for branch in interface.BRANCHES])
 
 
 @unittest.skipUnless(STACK, "Optional CPU PEFT/Trainer stack is not installed")
@@ -32,7 +89,7 @@ class TwinTrainingTests(unittest.TestCase):
     def run_twins(self, *, passing=None, incomplete=False, dropout=0, parent_change=None,
                   bad_pin=False, training_args=None, budgets=None,
                   fail_training=False, fail_metadata=False, fail_load=False,
-                  expire_reload=False, name="attempt"):
+                  expire_reload=False, name="attempt", cohort_size=8, pinned_sizes=(8,)):
         import torch
         from transformers import LlamaConfig, LlamaForCausalLM, TrainerCallback
 
@@ -56,7 +113,7 @@ class TwinTrainingTests(unittest.TestCase):
                                      max_cost_usd=1, gpu_hourly_usd=1))
         groups = {name: [row(task, role, program=f"print({task}) # {role}")
                          for task in tasks for role in interface.ROLES]
-                  for name, tasks in (("twin_continuation", range(11, 19)),
+                  for name, tasks in (("twin_continuation", range(11, 11 + cohort_size)),
                                       ("development", range(101, 121)))}
         passing = passing if passing is not None else {branch: {6, 24, 96} for branch in interface.BRANCHES}
         observed = dict(batches={branch: [] for branch in interface.BRANCHES}, segments=[], models=[],
@@ -166,6 +223,8 @@ class TwinTrainingTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(pinning, "load_contract", return_value=contract))
             stack.enter_context(mock.patch.object(pinning, "load_tokenizer", return_value=tokenizer))
             load = stack.enter_context(mock.patch.object(train.prepare, "load_prepared", return_value=groups))
+            stack.enter_context(mock.patch.object(train.prepare, "read_prepared",
+                                                  return_value={"twin_cohort_sizes": pinned_sizes}))
             stack.enter_context(mock.patch.object(adapter, "attach", side_effect=observed_attach))
             stack.enter_context(mock.patch.object(training, "build_trainer", side_effect=observed_build))
             if expire_reload:
@@ -186,7 +245,7 @@ class TwinTrainingTests(unittest.TestCase):
                                  shared_run=Path(os.path.relpath(parent)), expected_shared_sha256="wrong" if bad_pin else
                                  pinning.artifacts.digest(parent_summary), runtime_factory=CpuRuntime)
             load.assert_called_once_with("prepared", "export", ["twin_continuation", "development"],
-                                         expected_prepared_sha256="prepared-pin")
+                                         expected_prepared_sha256="prepared-pin", twin_cohort_size=None)
         self.assertIs(observed["resources"].event, observed["event"])
         renderer = Renderer(tokenizer, max_total_tokens=512, max_new_tokens=4, terminator_id=2)
         rendered = [renderer.render(value) for value in groups["twin_continuation"]]
@@ -258,6 +317,19 @@ class TwinTrainingTests(unittest.TestCase):
         for segment in observed["segments"][2:]:
             self.assertEqual(segment["optimizer_steps_before"], {6})
             self.assertIn(segment["branch"], str(segment["resume"]))
+
+    def test_nested_shortfall_reconciles_partial_batches_after_resume(self):
+        result, observed = self.run_twins(cohort_size=23, pinned_sizes=(8, 23),
+                                          budgets=dict(max_tokens=3_000_000, max_fit_tokens=1_000_000),
+                                          passing={branch: {18} for branch in interface.BRANCHES})
+        self.assertEqual(result["status"], "passed", result["error"])
+        self.assertEqual(result["selected"]["step"], 18)
+        self.assertEqual([pair["step"] for pair in result["candidates"]], [18, 72, 288])
+        for branch in interface.BRANCHES:
+            steps = [segment["optimizer_steps_before"] for segment in observed["segments"]
+                     if segment["branch"] == branch]
+            self.assertEqual(steps, [set(), {18}, {72}])
+            self.assertEqual(len(observed["batches"][branch]), 23 * 3 * 16)
 
     def test_total_and_fit_budgets_are_rejected_before_loading_either_twin(self):
         for name in ("max_tokens", "max_fit_tokens"):

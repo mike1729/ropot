@@ -7,6 +7,7 @@ The independently reviewed allocation pin is the approval boundary.
 
 from importlib import import_module
 import json
+import math
 from pathlib import Path
 import re
 
@@ -56,6 +57,9 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
                       (__file__, data.__file__, interface.__file__, training_format.__file__))})
     if dataset_kind == REDESIGNED:
         record["twin_cohort_sizes"] = cohort_sizes
+        updates = matched_checkpoint_updates(cohort_sizes)
+        if updates:
+            record["twin_checkpoint_updates"] = updates
     with artifacts.publication_directory(output_dir) as staging:
         artifacts.write_json(staging / "prepared.json", record)
         digest = artifacts.sha256((staging / "prepared.json").read_bytes())
@@ -88,6 +92,19 @@ def _cohort_sizes(allocation, requirement, full_size):
     if not sizes or sizes[-1] != full_size:
         raise ValueError("Twin cohort sizes must end at the full continuation size")
     return sizes
+
+
+def optimizer_updates_per_pass(row_count):
+    """The training recipe flushes a partial four-row accumulation at each pass end."""
+    return (row_count + 3) // 4
+
+
+def matched_checkpoint_updates(cohort_sizes):
+    """Align all continuation cohorts at checkpoints that end a full data pass."""
+    if len(cohort_sizes) < 2:
+        return ()
+    block = math.lcm(*(optimizer_updates_per_pass(len(interface.ROLES) * size) for size in cohort_sizes))
+    return tuple(block * multiplier for multiplier in (1, 4, 16))
 
 
 def _selection(allocation, failed_task_ids, counts):
@@ -219,13 +236,24 @@ def _inspect_rows(grouped_rows, targets, dataset_kind):
     return digests, duplicates
 
 
-def load_prepared(prepared_root, export_root, group_names, *, expected_prepared_sha256, twin_cohort_size=None):
-    """Load pinned groups with the requested continuation prefix, without reading the allocation."""
+def read_prepared(prepared_root, *, expected_prepared_sha256):
+    """Read the pinned preparation metadata without loading group payloads."""
     record = data._read_pinned(Path(prepared_root).resolve(), "prepared.json", expected_prepared_sha256)
     if record["schema_version"] != SCHEMA_VERSION:
         raise ValueError("Unsupported prepared schema version")
     if record["target_table"] != _target_table():
         raise ValueError("Prepared target table differs from current targets")
+    if record["dataset_kind"] not in (HISTORICAL, REDESIGNED):
+        raise ValueError("Unsupported prepared dataset kind")
+    if "twin_checkpoint_updates" in record and tuple(record["twin_checkpoint_updates"]) != (
+            matched_checkpoint_updates(record.get("twin_cohort_sizes", ()))):
+        raise ValueError("Prepared twin checkpoint updates differ from the common cohort schedule")
+    return record
+
+
+def load_prepared(prepared_root, export_root, group_names, *, expected_prepared_sha256, twin_cohort_size=None):
+    """Load pinned groups with the requested continuation prefix, without reading the allocation."""
+    record = read_prepared(prepared_root, expected_prepared_sha256=expected_prepared_sha256)
     group_names = tuple(group_names)
     if twin_cohort_size is not None:
         allowed = record.get("twin_cohort_sizes", [len(record["groups"]["twin_continuation"])])

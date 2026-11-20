@@ -241,6 +241,32 @@ authenticated replay triples and applies the pinned quotas and minima in
 allocation order. The export retains the exact approved allocation and recipe
 bytes and passes the training reader before publication.
 
+### Case exposure audit
+
+`scripts.whole_program_exposure` loads case pools from authorized Stage 02
+construction and development tasks and the pinned October supplementary case
+sets. Its audit retains historical disclosures and scans saved model requests
+from the earlier campaign and the later monitor, DeepInfra, RunPod and
+whole-program experiments. It covers saved reviewer prompts, message content,
+retained reasoning and tool arguments. Token-array wire inputs are decoded with
+the pinned tokenizers.
+
+The report records the SHA-256 of each source, request counts and the first
+disclosure location for each matched input. It pins the supplementary cases,
+matching and roster code, and the decoder version. The scan accepts the
+reviewed set of artifacts without requests and stops on an unknown format.
+Counts can include duplicate captures of a request. Matching is global except
+for the four previously approved task-specific contextual reviews. Unidentified
+new requests receive global matching. The audit covers saved evidence only.
+The final allocation must separately bind the approved case-view digests.
+
+With the execution and analysis dependencies installed, rebuild the audit and
+draft roster in a new directory from the repository root.
+
+```sh
+.venv/bin/python -m scripts.whole_program_exposure /tmp/whole-program-exposure
+```
+
 ### 100+50 acquisition decisions pending the allocation freeze
 
 - Assign 30 shared-honest and 70 twin-continuation construction tasks. Retain

@@ -58,6 +58,15 @@ def tokenizer_files(runtime):
     return files
 
 
+def reserve_cost_usd(runtime, reply_allowance, output_token_allowance):
+    """Compute and enforce the uncached reservation for a finite round."""
+    reserved = (reply_allowance * runtime['max_total_tokens'] * runtime['input_usd_per_million']
+                + output_token_allowance * runtime['output_usd_per_million']) / 1e6
+    if not math.isfinite(reserved) or reserved > runtime['max_cost_usd']:
+        raise ValueError('Entire finite run exceeds the planned uncached spending ceiling')
+    return reserved
+
+
 def bind(path, reply_allowance, output_token_allowance, sources, *, source):
     path = Path(path).resolve(strict=True)
     raw = path.read_bytes()
@@ -66,10 +75,7 @@ def bind(path, reply_allowance, output_token_allowance, sources, *, source):
     if model_profile(runtime['model'])['source'] != source:
         raise ValueError('DeepInfra model does not match the requested actor/synthetic source')
     runtime['tokenizer_path'] = str(Path(runtime['tokenizer_path']).resolve(strict=True))
-    planned = (reply_allowance * runtime['max_total_tokens'] * runtime['input_usd_per_million']
-               + output_token_allowance * runtime['output_usd_per_million']) / 1e6
-    if not math.isfinite(planned) or planned > runtime['max_cost_usd']:
-        raise ValueError('Entire finite run exceeds the planned uncached spending ceiling')
+    planned = reserve_cost_usd(runtime, reply_allowance, output_token_allowance)
     files = tokenizer_files(runtime)
     files.update({str(p.resolve()): generation.file_hash(p) for p in
                   (*sources, WORKER, Path(__file__), ROOT / 'requirements-deepinfra.txt')})

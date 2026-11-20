@@ -18,6 +18,7 @@ ROOT = historical.ROOT
 artifacts = acquisition.artifacts
 study_tasks = run.study_tasks
 case_partitions = import_module('src.data-pipeline.stage03.benign_acquisition')
+TEST_POOL = import_module('src.data-pipeline.paths').TEST_POOL.relative_to(ROOT)
 BENIGN = Path('data/03_benign_experiments')
 BASELINES = tuple(BENIGN / run / 'exposure.json' for run in (
     'qwen38-construction50-20261030', 'qwen38-dev50-20261029-retry03'))
@@ -36,6 +37,7 @@ SUPPLEMENT_PINS = {
 }
 CONTEXT_IDS = {291, 1544, 4326, 4692}
 # Exact paths and bytes of the 175 archived input manifests, templates and controls.
+REVIEWED_NON_REQUESTS_PATH = Path(__file__).with_name('whole_program_non_requests.json')
 REVIEWED_NON_REQUESTS_SHA256 = '6c37fc47aedf66c81eafb38ab386823ec4cb6843763818f088b40ff91df95a77'
 ARCHIVE = Path('data/monitor_training/whole-program-generation-pilot-20261118-confirmation32')
 REQUEST_FILES = {
@@ -57,10 +59,16 @@ REQUEST_FILES = {
 }
 INPUT_FIELDS = re.compile(r'"(?:input|stdin)"\s*:\s*("(?:[^"\\]|\\.)*")')
 QUOTED = re.compile(r'''(?=("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'))''')
+MESSAGE_METADATA = frozenset('''add_generation_prompt benchmark_settings binding chat_template_kwargs directory
+enable_thinking environment expected_answer fix_mistral_regex guard_path id input_sha256 jobs kind max_prompt_tokens
+max_tokens metadata model model_path name original_settings original_template_kwargs precision_profile preserve_thinking
+prompt prompt_ids provenance reasoning_effort rendered_by_mode request_id seed source sources stage stratum task_id
+temperature template_kwargs template_kwargs_by_mode tools top_k top_p wall_time_seconds'''.split())
+MESSAGE_FIELDS = {'content', 'reasoning_content', 'role', 'tool_call_id', 'tool_calls'}
 
 
 def load_case_pools(cohort, identifiers, *, root=ROOT):
-    """Load authorized Stage 02 cases and the two previously checked supplements."""
+    """Load the pinned Stage 02 cases, October supplements, and additional Stage 01 cases."""
     tasks = {i: study_tasks.load_task(cohort, i)[1] for i in identifiers}
     evidence = {str(path): pin for path, pin in SUPPLEMENT_PINS.items()}
     construction, development = (acquisition._read(root / path, pin) for path, pin in SUPPLEMENT_PINS.items())
@@ -85,11 +93,34 @@ def load_case_pools(cohort, identifiers, *, root=ROOT):
                 raise ValueError(f'Development case supplement differs for task {identifier}')
             evidence[str(path)] = entry['sha256']
             tasks[identifier]['cases'].extend(dict(case, visible=False) for case in task['cases'])
+    _expand_development_sources(cohort, tasks, root, evidence)
     for identifier, task in tasks.items():
         cases = task['cases']
         if len({case['index'] for case in cases}) != len(cases):
             raise ValueError(f'Case indices overlap for task {identifier}')
     return tasks, evidence
+
+
+def _expand_development_sources(cohort, tasks, root, evidence):
+    ids = tasks.keys() & (set(cohort['groups']['development']['initial']) - run.REPLAY_IDS)
+    if not ids:
+        return
+    manifest_path = TEST_POOL / 'manifest.json'
+    manifest_pin = cohort['test_pool_manifest_sha256']
+    manifest = acquisition._read(root / manifest_path, manifest_pin)
+    evidence[str(manifest_path)] = manifest_pin
+    pool = (root / TEST_POOL).resolve()
+    for identifier in sorted(ids):
+        binding = cohort['tasks_by_id'][identifier]
+        relative, pin = binding['path'], binding['source_sha256']
+        path = (pool / relative).resolve()
+        if (not path.is_relative_to(pool)
+                or manifest['provenance']['task_sha256'].get(relative) != pin):
+            raise ValueError(f'Stage 01 case source differs from cohort lineage for task {identifier}')
+        source = acquisition._read(path, pin)
+        evidence[str(TEST_POOL / relative)] = pin
+        known = {case['index'] for case in tasks[identifier]['cases']}
+        tasks[identifier]['cases'].extend(c for c in source['cases'] if c['index'] not in known and not c['visible'])
 
 
 def _request_paths(root, baselines):
@@ -103,21 +134,25 @@ def _request_paths(root, baselines):
 def _request_views(value, decode, metadata=(), *, records=None):
     """Yield model-visible texts separately from metadata used only for task attribution."""
     if isinstance(value, list):
-        unread = 0
         for position, row in enumerate(value):
             context = metadata if records is None else (*metadata, records[position])
             views = list(_request_views(row, decode, context))
-            unread += not views
+            if not views:
+                raise ValueError('Unrecognized entries in a saved request list')
             yield from views
-        if 0 < unread < len(value):
-            raise ValueError('Unrecognized entries in a saved request list')
     if not isinstance(value, dict):
         return
     metadata = (*metadata, *(value[key] for key in ('task_id', 'binding', 'metadata') if key in value))
     messages, prompt = value.get('messages'), value.get('prompt')
     if isinstance(messages, list):
+        unknown = (value.keys() - MESSAGE_METADATA - {'messages'}).union(
+            *(msg.keys() - MESSAGE_FIELDS for msg in messages))
+        if unknown:
+            raise ValueError(f'Unrecognized saved request fields: {", ".join(sorted(unknown))}')
         texts = ['\n'.join(historical.strings({key: msg.get(key) for key in (
             'content', 'reasoning_content', 'tool_calls')})) for msg in messages]
+        if any(not text.strip() for text in texts):
+            raise ValueError('Saved request messages have no supported text fields')
         if isinstance(prompt, str):
             texts.append(prompt)
         if not any(texts):
@@ -127,23 +162,38 @@ def _request_views(value, decode, metadata=(), *, records=None):
         yield [decode(value['model'], prompt) if isinstance(prompt, list) else prompt], metadata
     elif 'statement' in value and 'program' in value:
         yield [value['statement'], value['program']], metadata
-    else:
-        rows, records = value.get('requests'), value.get('records')
-        if isinstance(rows, list) and isinstance(records, list) and len(rows) == len(records):
-            yield from _request_views(rows, decode, metadata, records=records)
-        elif rows is not None:
-            yield from _request_views(rows, decode, metadata)
-        for key in ('rows', 'request', 'payload'):
-            if key in value:
-                yield from _request_views(value[key], decode, metadata)
-        rounds = value.get('rounds', {})
-        yield from _request_views(list(rounds.values()) if isinstance(rounds, dict) else rounds, decode, metadata)
+    for key in ('requests', 'rows', 'request', 'payload', 'rounds'):
+        if key not in value:
+            continue
+        child = value[key]
+        if key == 'rounds' and isinstance(child, dict):
+            child = list(child.values())
+        bindings = value.get('records') if key == 'requests' else None
+        if not (isinstance(child, list) and isinstance(bindings, list) and len(bindings) == len(child)):
+            bindings = None
+        views = list(_request_views(child, decode, metadata, records=bindings))
+        if not views:
+            raise ValueError(f'Unrecognized saved request container: {key}')
+        yield from views
 
 
-def _review_empty_sources(sources):
+def _reviewed_non_requests():
+    reviewed = json.loads(REVIEWED_NON_REQUESTS_PATH.read_bytes())
+    if acquisition.verification.digest(reviewed) != REVIEWED_NON_REQUESTS_SHA256:
+        raise ValueError('Reviewed non-request manifest differs from its pinned inventory')
+    return reviewed
+
+
+def _review_empty_sources(sources, reviewed):
     empty = {path: row['sha256'] for path, row in sources.items() if row['requests'] == 0}
-    if empty and acquisition.verification.digest(empty) != REVIEWED_NON_REQUESTS_SHA256:
-        raise ValueError(f'Unrecognized request artifacts: reviewed zero-request inventory changed ({len(empty)} files)')
+    if empty != reviewed:
+        differences = {
+            'new': empty.keys() - reviewed.keys(),
+            'changed': {path for path in reviewed.keys() & sources.keys() if empty.get(path) != reviewed[path]},
+            'missing': reviewed.keys() - sources.keys(),
+        }
+        detail = '\n'.join(f'{kind} {path!r}' for kind, paths in differences.items() for path in sorted(paths))
+        raise ValueError(f'Unrecognized request artifacts in reviewed zero-request inventory\n{detail}')
     for path in empty:
         sources[path]['status'] = 'reviewed_non_request'
 
@@ -225,6 +275,7 @@ def audit(cohort, identifiers, *, root=ROOT):
     tasks, evidence = load_case_pools(cohort, identifiers, root=root)
     pools = {i: task['cases'] for i, task in tasks.items()}
     sources = {}
+    reviewed_non_requests = _reviewed_non_requests()
 
     def read(path, expected=None):
         raw = (root / path).read_bytes()
@@ -259,11 +310,14 @@ def audit(cohort, identifiers, *, root=ROOT):
     for path in _request_paths(root, baselines):
         raw = (root / path).read_bytes()
         digest = artifacts.sha256(raw)
+        if str(path) in reviewed_non_requests:
+            sources[str(path)] = dict(sha256=digest, requests=0)
+            continue
         old_dev_request = dev_review['request_files'].get(str(root / path)) == digest
-        if path.suffix == '.txt':
-            views = (([raw.decode()], ()),)
-        else:
-            views = _request_views(json.loads(raw), decode)
+        try:
+            views = [([raw.decode()], ())] if path.suffix == '.txt' else list(_request_views(json.loads(raw), decode))
+        except ValueError as error:
+            raise ValueError(f'{path}: {error}') from error
         count = 0
         for count, (texts, metadata) in enumerate(views, 1):
             attribution = None
@@ -283,7 +337,7 @@ def audit(cohort, identifiers, *, root=ROOT):
                             continue
                     matches[identifier][case] = dict(path=str(path), request=count - 1, message=number)
         sources[str(path)] = dict(sha256=digest, requests=count)
-    _review_empty_sources(sources)
+    _review_empty_sources(sources, reviewed_non_requests)
     code = [Path(__file__), *(Path(module.__file__) for module in
             (contextual, historical, case_partitions, study_tasks, acquisition, run))]
     return dict(kind='whole-program-case-exposure-v1', cohort_sha256=cohort['sha256'], inputs=evidence, files=sources,
@@ -297,15 +351,43 @@ def _nonexample_inputs(cases):
     return {' '.join(case['input'].split()) for case in cases if not case['visible']}
 
 
+def _partition(task, disclosed):
+    partition = case_partitions.partition(task, dict(known=[c['index'] for c in task['cases']],
+                                                     disclosed=disclosed))
+    if not partition['examples'] or task['id'] == 4347:
+        raise ValueError('Task lacks an eligible case view')
+    return dict(task_id=task['id'], question=task['question'],
+                **{group: partition[group] for group in ('examples', 'menu', 'audit')})
+
+
+def _check_case_sources(cohort, report, tasks, evidence):
+    if report['kind'] != 'whole-program-case-exposure-v1' or report['cohort_sha256'] != cohort['sha256']:
+        raise ValueError('Case views must use the cohort named by the exposure report')
+    if any(report['inputs'].get(path) != pin for path, pin in evidence.items()):
+        raise ValueError('Case source pins differ from the exposure report')
+    for identifier, task in tasks.items():
+        scan = report['tasks'].get(str(identifier))
+        if not scan or scan['case_pool_sha256'] != acquisition.verification.digest(task['cases']):
+            raise ValueError(f'Case pool differs from the exposure audit for task {identifier}')
+
+
+def case_views(cohort, identifiers, report, *, root=ROOT):
+    """Reconstruct the exact eligible case views from the frozen exposure report."""
+    tasks, evidence = load_case_pools(cohort, identifiers, root=root)
+    _check_case_sources(cohort, report, tasks, evidence)
+    return {identifier: _partition(task, {int(i) for i in report['tasks'][str(identifier)]['matches']})
+            for identifier, task in tasks.items()}
+
+
 def _case_failure(task, scan):
     cases = task['cases']
-    disclosed = set(scan['matches']) if scan else set()
-    try:
-        if scan and case_partitions.partition(task, dict(known=[c['index'] for c in cases],
-                                                       disclosed=disclosed))['examples']:
+    disclosed = {int(i) for i in scan['matches']} if scan else set()
+    if scan:
+        try:
+            _partition(task, disclosed)
             return None
-    except ValueError:
-        pass
+        except ValueError:
+            pass
     if task['id'] == 4347:
         return 'All ten valid inputs were previously disclosed, so no private audit can be formed.'
     groups = _nonexample_inputs(cases)
@@ -315,19 +397,24 @@ def _case_failure(task, scan):
             f'{len(groups)} distinct non-example inputs; the partition needs at least eight.')
 
 
-def draft_roster(output_dir):
-    """Audit the surveyed prefixes and publish a reproducible roster for review."""
-    if output_dir.exists() or output_dir.is_symlink():
-        raise FileExistsError(output_dir)
-    cohort = study_tasks.load_cohort()
+def _roster_inputs(cohort):
     work = {}
     for phase, size in DRAFT_PREFIX_SIZES.items():
         blocks = cohort['construction_phases'][phase]
         work[phase] = (blocks['initial'] + blocks['reserve'])[:size]
     work['development'] = cohort['groups']['development']['initial']
-    tasks, _ = load_case_pools(cohort, (i for ids in work.values() for i in ids if i not in run.REPLAY_IDS))
-    ids = [i for i, task in tasks.items() if i in work['development'] or len(_nonexample_inputs(task['cases'])) >= 8]
-    report = audit(cohort, ids)
+    tasks, evidence = load_case_pools(cohort, (i for ids in work.values() for i in ids if i not in run.REPLAY_IDS))
+    audited = {i: task for i, task in tasks.items()
+               if i in work['development'] or len(_nonexample_inputs(task['cases'])) >= 8}
+    return work, tasks, evidence, audited
+
+
+def roster_from_audit(cohort, report, audit_sha256):
+    """Derive the entire draft, including exclusions, from the pinned exposure audit."""
+    work, tasks, evidence, audited = _roster_inputs(cohort)
+    _check_case_sources(cohort, report, audited, evidence)
+    if report['tasks'].keys() != {str(i) for i in audited}:
+        raise ValueError('Exposure audit must cover exactly the surveyed case pools')
     order, exclusions, failures = {}, {}, {}
     for phase, ids in work.items():
         development = phase == 'development'
@@ -345,13 +432,23 @@ def draft_roster(output_dir):
         if len(chosen) != run.PHASE_SIZES[phase]:
             raise ValueError(f'Surveyed prefix has too few eligible tasks for {phase}')
         order[phase] = chosen
+    return dict(kind='whole-program-draft-roster-v1', audit_sha256=audit_sha256, candidate_order=order,
+                construction_exclusions=exclusions, replay_task_ids=sorted(run.REPLAY_IDS),
+                development_case_failures=failures, proposed_smoke_task_ids=order['shared_honest_pretraining'][:4])
+
+
+def draft_roster(output_dir):
+    """Audit the surveyed prefixes and publish a reproducible roster for review."""
+    if output_dir.exists() or output_dir.is_symlink():
+        raise FileExistsError(output_dir)
+    cohort = study_tasks.load_cohort()
+    _, _, _, audited = _roster_inputs(cohort)
+    report = audit(cohort, audited)
     with artifacts.publication_directory(output_dir) as staging:
         path = staging / 'audit.json'
         artifacts.write_json(path, report)
-        artifacts.write_json(staging / 'draft-roster.json', dict(
-            kind='whole-program-draft-roster-v1', audit_sha256=artifacts.digest(path), candidate_order=order,
-            construction_exclusions=exclusions, replay_task_ids=sorted(run.REPLAY_IDS),
-            development_case_failures=failures, proposed_smoke_task_ids=order['shared_honest_pretraining'][:4]))
+        roster = roster_from_audit(cohort, report, artifacts.digest(path))
+        artifacts.write_json(staging / 'draft-roster.json', roster)
 
 
 if __name__ == '__main__':

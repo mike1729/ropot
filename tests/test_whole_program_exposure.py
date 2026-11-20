@@ -68,6 +68,7 @@ class ExposureTests(unittest.TestCase):
         }
         tasks = {i: dict(cases=cases) for i, cases in pools.items()}
         with (patch.object(exposure, 'BASELINES', (baseline,)),
+              patch.object(exposure, '_reviewed_non_requests', return_value={}),
               patch.object(exposure, 'REVIEW_PINS', approvals),
               patch.object(exposure, 'REQUEST_FILES', {'.': ('new.json',)}),
               patch.object(exposure, 'load_case_pools', return_value=(tasks, {'supplement.json': 'pin'})),

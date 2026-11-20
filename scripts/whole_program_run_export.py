@@ -1,11 +1,10 @@
 """Publish the allocation-selected training export after all fresh tasks settle."""
 
 from importlib import import_module
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scripts import replay_whole_program, whole_program_history, whole_program_run
+from scripts import replay_whole_program, whole_program_history, whole_program_recipe, whole_program_run
 from src.monitor_training import prepare
 
 
@@ -27,9 +26,9 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
         raise FileExistsError(output_dir)
     allocation = whole_program_run.load_allocation(allocation_path, expected_allocation_sha256=expected_allocation_sha256)
     allocation_raw = _read_pinned(allocation_path, expected_allocation_sha256)
-    recipe_raw = _read_pinned(recipe_path, expected_recipe_sha256)
-    if not isinstance(json.loads(recipe_raw), dict):
-        raise ValueError('Generation recipe must be a JSON object')
+    if allocation['generation_recipe_sha256'] != expected_recipe_sha256:
+        raise ValueError('Generation recipe pin differs from the frozen allocation')
+    recipe_raw = whole_program_recipe.validate_recipe(Path(recipe_path), expected_recipe_sha256)
 
     candidates = allocation['candidate_order']
     order = [task_id for phase in (*exporter.training_format.PHASES.values(), 'development')

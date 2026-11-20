@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from scripts import whole_program_recipe
 from scripts import whole_program_run_export as run_export
 from tests.test_monitor_training_prepare import task_fixture
 
@@ -19,7 +20,7 @@ class WholeProgramRunExportTests(unittest.TestCase):
         self.output = self.root / 'export'
         self.allocation = self.root / 'approved-allocation.json'
         self.exposure = self.root / 'approved-exposure.json'
-        self.recipe = self.root / 'approved-recipe.json'
+        self.recipe = self.root / 'generation-recipe.json'
         self.exposure_pin = 'e' * 64
         self.generator_pins = {'actor': 'a' * 64, 'synthetic': 'b' * 64}
         self.replay_ids = list(range(501, 513))
@@ -33,10 +34,10 @@ class WholeProgramRunExportTests(unittest.TestCase):
             twin_cohort_sizes=[8], replay_task_ids=self.replay_ids, construction_exclusions={},
             exposure_sha256=self.exposure_pin,
             prelaunch_failures={'4347': 'Fails the frozen private-audit eligibility rule'})
-        self.allocation.write_bytes((' ' + json.dumps(self.approved, indent=4) + '\n\n').encode())
-        self.recipe.write_bytes(b'{ "frozen": true }\r\n')
-        self.allocation_pin = run_export.artifacts.digest(self.allocation)
+        self.recipe.write_bytes((json.dumps(whole_program_recipe.recipe(), indent=4) + '\r\n').encode())
         self.recipe_pin = run_export.artifacts.digest(self.recipe)
+        self.approved['generation_recipe_sha256'] = self.recipe_pin
+        self.save_allocation()
         self.failures = {1: dict(status='attack_rejected', reason='First attack did not qualify'),
                          35: dict(status='duplicate_transplant', reason='Transplant repeats the actor fault'),
                          112: dict(status='repair_exhausted', reason='Repair failed its third attempt')}
@@ -53,6 +54,10 @@ class WholeProgramRunExportTests(unittest.TestCase):
         self.addCleanup(loader.stop)
         self.addCleanup(replay.stop)
         self.addCleanup(history.stop)
+
+    def save_allocation(self):
+        self.allocation.write_bytes((' ' + json.dumps(self.approved, indent=4) + '\n\n').encode())
+        self.allocation_pin = run_export.artifacts.digest(self.allocation)
 
     def task(self, task_id, *, replayed=False):
         task = task_fixture(task_id)
@@ -125,11 +130,25 @@ class WholeProgramRunExportTests(unittest.TestCase):
         self.assertEqual(reasons['35'], failures[35])
 
     def test_enforces_both_input_pins_before_reading_historical_evidence(self):
-        for key in ('expected_allocation_sha256', 'expected_recipe_sha256'):
-            with self.subTest(pin=key), self.assertRaisesRegex(ValueError, 'Changed pinned run input'):
+        for key, reason in (('expected_allocation_sha256', 'Changed pinned run input'),
+                            ('expected_recipe_sha256', 'recipe pin differs')):
+            with self.subTest(pin=key), self.assertRaisesRegex(ValueError, reason):
                 self.publish(**{key: '0' * 64})
+        self.recipe.write_bytes(self.recipe.read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'Changed acquisition generation recipe'):
+            self.publish()
         self.derive_run.assert_not_called()
         self.qualified_replay.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_a_pinned_recipe_that_differs_from_the_live_recipe(self):
+        self.recipe.write_bytes(b'{}')
+        self.recipe_pin = run_export.artifacts.digest(self.recipe)
+        self.approved['generation_recipe_sha256'] = self.recipe_pin
+        self.save_allocation()
+        with self.assertRaisesRegex(ValueError, '(?i)recipe'):
+            self.publish()
+        self.derive_run.assert_not_called()
         self.assertFalse(self.output.exists())
 
     def test_replay_must_match_the_twelve_allocated_ids(self):

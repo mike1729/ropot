@@ -223,7 +223,9 @@ Only rejected or submitted-but-unusable replies enter a new attempt, up to the
 three-attempt limit. Each launch is explicit.
 
 Pass independent allocation and exposure SHA-256 pins to `prepare_attacks`.
-The allocation records cohort ownership, candidate order, replay IDs,
+The allocation also binds the SHA-256 of the sibling `generation-recipe.json`.
+Preparation and launch check that it matches the enforced recipe. The allocation
+records cohort ownership, candidate order, replay IDs,
 prelaunch failures, disjoint fresh shards and shard spending ceilings. Record
 each skipped construction candidate before the end of each selected phase
 prefix in `construction_exclusions`. The
@@ -266,6 +268,24 @@ draft roster in a new directory from the repository root.
 ```sh
 .venv/bin/python -m scripts.whole_program_exposure /tmp/whole-program-exposure
 ```
+
+After reviewing the audit digest, prepare the allocation and exact case views offline.
+
+```bash
+.venv/bin/python -m scripts.whole_program_freeze /tmp/whole-program-exposure \
+  /tmp/whole-program-bundle --expected-audit-sha256 "$AUDIT_SHA256"
+```
+
+The bundle builder re-derives the roster from the pinned audit and requires the
+saved draft to match byte for byte. The bundle's `review.json` records the
+proposed pins and the worst-case generation reservations at pinned rates.
+Keep `private-case-views.json` local. It holds the ordered views per shard for
+`prepare_attacks`.
+Approve the allocation, exposure and recipe digests separately before dispatch.
+For fresh development tasks, the audit restores any non-example cases omitted
+by Stage 02 from the pinned, reference-qualified Stage 01 sources. The matcher
+and partition remain the same. The report pins those source files and the exact
+case views can be rebuilt from its matches.
 
 ### 100+50 acquisition decisions pending the allocation freeze
 

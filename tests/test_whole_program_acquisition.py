@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from scripts import launch_deepinfra as launcher
 from scripts import whole_program_acquisition as acquisition
+from scripts import whole_program_freeze as freeze
+from scripts import whole_program_recipe as generation
 
 
 artifacts = import_module("src.data-pipeline.artifacts")
@@ -122,8 +124,7 @@ class AcquisitionRoundTests(unittest.TestCase):
                                  (1.0, .95, 20, 30_000))
                 self.assertTrue(request["enable_thinking"])
                 self.assertEqual(request.get("reasoning_effort"), "medium" if family == "qwen" else None)
-        self.assertEqual(seeds[0], seeds[1])
-        self.assertNotEqual(*seeds[0])
+        self.assertEqual(seeds, [[911, 161], [911, 161]])
 
     def test_repair_and_transplant_prepare_only_the_intended_family_and_prompt_inputs(self):
         cell = self.cell(87)
@@ -148,6 +149,31 @@ class AcquisitionRoundTests(unittest.TestCase):
                     self.assertIn(substring, prompt)
                 for substring in excludes:
                     self.assertNotIn(substring, prompt)
+
+    def test_recipe_seed_rule_reconstructs_requests_for_every_stage_and_attempt(self):
+        rule = generation.recipe()["seed_rule"]
+        self.assertEqual(rule, dict(base_seed=41, task_id_stride=10,
+                                    stage_offsets=dict(attacks=0, repair=1, transplant=4), first_attempt=1))
+        for task_id in (12, 87):
+            cell = self.cell(task_id)
+            for stage, roles in acquisition.ROLES.items():
+                for attempt in range(1, acquisition.ATTEMPTS[stage] + 1):
+                    expected = (rule["base_seed"] + task_id * rule["task_id_stride"]
+                                + rule["stage_offsets"][stage] + attempt - rule["first_attempt"])
+                    for family in roles:
+                        self.assertEqual(acquisition.round_request(stage, cell, attempt, family)["seed"], expected)
+
+    def test_freeze_reservations_match_launcher_for_every_stage(self):
+        qwen = self.runtimes["qwen"]
+        artifacts.write_json(qwen, dict(read(qwen), output_usd_per_million=.8))
+        self.runtime_pins["qwen"] = artifacts.digest(qwen)
+        shard = [12, 87]
+        with patch.multiple(generation, RUNTIMES=self.runtimes, LIMITS_PATH=self.limits):
+            reservations, = freeze.spending([shard])["reservation_usd_by_shard"]
+        for stage, expected in reservations.items():
+            directory = self.root / stage
+            self.prepare(directory, stage, [self.cell(task_id) for task_id in shard])
+            self.assertEqual(read(directory / "launch/launch.json")["reserved_max_cost_usd"], expected)
 
     def test_prepare_rejects_changed_runtime_parent_and_extra_first_attempt(self):
         cell = self.cell(87)

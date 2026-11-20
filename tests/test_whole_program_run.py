@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from scripts import launch_deepinfra as launcher
 from scripts import whole_program_acquisition as acquisition
+from scripts import whole_program_recipe
 from scripts import whole_program_run as run
 from tests import test_whole_program_acquisition as fixtures
 
@@ -36,13 +37,16 @@ class WholeProgramRunTests(unittest.TestCase):
                                        self.cells[task['task_id']]['references']))
         self.path = self.root / 'allocation.json'
         self.exposure_path = self.root / 'exposure.json'
+        self.recipe_path = self.root / run.RECIPE_FILENAME
+        run.artifacts.write_json(self.recipe_path, whole_program_recipe.recipe())
         run.artifacts.write_json(self.exposure_path,
             dict(task_sha256={str(i): acquisition.verification.digest(cell['task']) for i, cell in self.cells.items()}))
         self.exposure_sha = run.artifacts.digest(self.exposure_path)
         self.allocation = dict(candidate_order=order, cohort_sha256=cohort['sha256'],
             advancement_rule='first-qualified-v1', selection_counts=run.SELECTION_COUNTS, twin_cohort_sizes=[8],
             fresh_shards=shards, replay_task_ids=sorted(run.REPLAY_IDS), prelaunch_failures={'4347': 'Exhausted domain'},
-            construction_exclusions={}, shard_max_cost_usd=[.5, 20, 10], exposure_sha256=self.exposure_sha)
+            construction_exclusions={}, shard_max_cost_usd=[.5, 20, 10], exposure_sha256=self.exposure_sha,
+            generation_recipe_sha256=run.artifacts.digest(self.recipe_path))
         self.save_allocation()
 
     def cell(self, identifier):
@@ -105,6 +109,26 @@ class WholeProgramRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'approved shard and case views'):
             self.prepare(cells=expected)
         self.assertFalse(run.RUN_ROOT.exists())
+
+    def test_preparation_rejects_an_incompatible_recipe_even_with_its_exact_pin(self):
+        run.artifacts.write_json(self.recipe_path, {})
+        self.allocation['generation_recipe_sha256'] = run.artifacts.digest(self.recipe_path)
+        self.save_allocation()
+        with self.assertRaisesRegex(ValueError, '(?i)recipe'):
+            self.prepare()
+        self.assertFalse(run.RUN_ROOT.exists())
+
+    def test_launch_rechecks_the_recipe_bound_during_preparation(self):
+        directory, pin = self.prepare()
+        launch = directory / 'launch'
+        manifest = fixtures.read(launch / 'launch.json')
+        self.assertEqual(manifest['files'].pop(str(self.recipe_path)), self.allocation['generation_recipe_sha256'])
+        with self.assertRaisesRegex(ValueError, 'lacks required allocation or predecessor pins'):
+            run.validate_run_launch(launch, manifest, fixtures.read(directory / 'plan.json'))
+        self.recipe_path.write_bytes(self.recipe_path.read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'Missing or changed evidence files'):
+            launcher.launch(launch, expected_sha256=pin)
+        self.assertFalse((launch / 'launch.claim').exists())
 
     def test_case_view_snapshot_is_part_of_each_canonical_launch(self):
         directory, pin = self.prepare()

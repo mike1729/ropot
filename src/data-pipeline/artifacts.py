@@ -16,13 +16,17 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
+
+
 def write_json(path, value):
     """Write indented, ASCII-escaped JSON with a final newline to an existing parent.
 
     Replace the file if present. Serialization and filesystem errors propagate;
     callers control staging and publication of the containing directory.
     """
-    path.write_text(json.dumps(value, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+    path.write_bytes(json_bytes(value))
 
 
 @contextmanager

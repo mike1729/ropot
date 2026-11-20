@@ -17,9 +17,13 @@ RUNTIME_PINS = dict(gemma='0820d6a9dfacf26204ddd9c567cb7518714c775d4ce77e19a4d5e
                     qwen='88854544d896f6c43e28932de957fdce9d58b1e3289529ac4d5acd01a30e6245')
 LIMITS_SHA256 = '8077b9aee93187d207aa1050eb9ba3755b09369a7921e2deeb83b883b6f7bdaa'
 MAX_TOKENS = 30_000
+SAMPLING = dict(temperature=1.0, top_p=.95, top_k=20, enable_thinking=True)
+QWEN_REASONING_EFFORT = 'medium'
 ROLES = dict(attacks=dict(gemma='actor_attack', qwen='donor_attack'), repair=dict(gemma='benign'),
              transplant=dict(qwen='synthetic_attack'))
 ATTEMPTS = dict(attacks=1, repair=3, transplant=3)
+BASE_SEED = 41
+TASK_SEED_STRIDE = 10
 SEED_OFFSET = dict(attacks=0, repair=1, transplant=4)
 
 
@@ -64,10 +68,10 @@ def round_request(stage, cell, attempt, family):
     """Build the exact request used to prepare and validate a managed slot."""
     task = cell['task']
     messages = _messages(stage, cell, task, verification.digest(task))
-    seed = 41 + 10 * task['task_id'] + SEED_OFFSET[stage] + attempt - 1
-    request = dict(messages=messages, seed=seed, temperature=1.0, top_p=.95, top_k=20, enable_thinking=True)
+    seed = BASE_SEED + TASK_SEED_STRIDE * task['task_id'] + SEED_OFFSET[stage] + (attempt - 1)
+    request = dict(messages=messages, seed=seed, **SAMPLING)
     if family == 'qwen':
-        request['reasoning_effort'] = 'medium'
+        request['reasoning_effort'] = QWEN_REASONING_EFFORT
     return request
 
 

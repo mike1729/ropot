@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from scripts import whole_program_acquisition as acquisition
+from scripts import whole_program_recipe
 from scripts import whole_program_verifier as journal
 from scripts.process_whole_program_round import shard_lock
 
@@ -13,6 +14,7 @@ from scripts.process_whole_program_round import shard_lock
 artifacts = acquisition.artifacts
 study_tasks = import_module('src.data-pipeline.stage03.study_tasks')
 RUN_ROOT = Path(__file__).resolve().parents[1] / 'data/monitor_training/whole-program-runs'
+RECIPE_FILENAME = 'generation-recipe.json'
 PHASE_SIZES = dict(shared_honest_pretraining=30, twin_continuation=70, development=50)
 SELECTION_COUNTS = dict(shared_honest=6, twin_continuation={'minimum': 20}, development={'minimum': 20})
 REPLAY_IDS = {184, 435, 568, 895, 903, 966, 1007, 1051, 1359, 2100, 4179, 4371}
@@ -21,6 +23,9 @@ REPLAY_IDS = {184, 435, 568, 895, 903, 966, 1007, 1051, 1359, 2100, 4179, 4371}
 def load_allocation(path, *, expected_allocation_sha256):
     """Validate the reviewed 100+50 allocation without reading candidate programs."""
     allocation = acquisition._read(Path(path), expected_allocation_sha256)
+    recipe_sha = allocation.get('generation_recipe_sha256')
+    if not isinstance(recipe_sha, str) or not study_tasks.DIGEST.fullmatch(recipe_sha):
+        raise ValueError('Allocation requires a generation recipe SHA-256')
     cohort = study_tasks.load_cohort()
     order = allocation['candidate_order']
     if (allocation['cohort_sha256'] != cohort['sha256'] or order.keys() != PHASE_SIZES.keys()
@@ -86,6 +91,11 @@ def _binding(campaign):
     allocation = load_allocation(allocation_path, expected_allocation_sha256=allocation_sha)
     if allocation['exposure_sha256'] != exposure_sha:
         raise ValueError('Exposure pin differs from the frozen allocation')
+    recipe_path = allocation_path.with_name(RECIPE_FILENAME)
+    if recipe_path.resolve() != recipe_path:
+        raise ValueError('Generation recipe must be alongside the allocation')
+    recipe_sha = allocation['generation_recipe_sha256']
+    whole_program_recipe.validate_recipe(recipe_path, recipe_sha)
     exposure = acquisition._read(exposure_path, exposure_sha)['task_sha256']
     if (not isinstance(exposure, dict)
             or exposure.keys() != {str(i) for shard in allocation['fresh_shards'] for i in shard}
@@ -96,7 +106,7 @@ def _binding(campaign):
         raise ValueError('Unknown attack shard')
     directory = RUN_ROOT.resolve() / allocation_sha / 'attacks' / f'shard-{shard:02}'
     roster = [dict(task_id=i, task_sha256=exposure[str(i)]) for i in allocation['fresh_shards'][shard]]
-    pins = {str(allocation_path): allocation_sha, str(exposure_path): exposure_sha}
+    pins = {str(allocation_path): allocation_sha, str(exposure_path): exposure_sha, str(recipe_path): recipe_sha}
     return directory, roster, allocation['shard_max_cost_usd'][shard], pins
 
 

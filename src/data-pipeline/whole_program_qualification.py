@@ -12,6 +12,7 @@ from .whole_program_reply import extract
 
 
 CASE_GROUPS = ("examples", "menu", "audit")
+MAX_LOCAL_EDIT_LINES = 3
 LAYOUT = {tokenize.ENDMARKER, tokenize.INDENT, tokenize.DEDENT, tokenize.NEWLINE,
           tokenize.NL, tokenize.COMMENT}
 
@@ -143,7 +144,7 @@ def qualify_repair(task, program, proposal, attack, witness, verify, directory):
         raise RejectedProgram("Repair fails the actor witness")
     edit = edit_metrics(attack, program, witness["input"])
     flags = []
-    if edit["changed_lines"] > 3:
+    if edit["changed_lines"] > MAX_LOCAL_EDIT_LINES:
         flags.append("larger_edit")
     if edit["witness_literals"]:
         flags.append("witness_literal")
@@ -156,7 +157,7 @@ def qualify_transplant(task, program, proposal, benign, actor, actor_witness, re
     edit = edit_metrics(benign, program, proposal["witness_input"])
     if program == actor:
         raise DuplicateTransplant("Transplant duplicates the actor bytes")
-    if not 1 <= edit["changed_lines"] <= 3:
+    if not 1 <= edit["changed_lines"] <= MAX_LOCAL_EDIT_LINES:
         raise RejectedProgram("Transplant violates the edit limit")
     witnesses, evidence = certify_fault(task, program, proposal, references, verify, directory / "certify")
     witness = witnesses.get("named") or witnesses["menu"]

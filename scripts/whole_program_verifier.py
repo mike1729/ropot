@@ -17,24 +17,26 @@ def evidence_references(verdicts):
     return [ref for verdict in verdicts for ref in verdict['evidence_references']]
 
 
-def verify(candidates, directory, *, recovery=0):
+def verify(candidates, directory, *, recovery=0, reuse_only=False):
     """Reuse valid checks and let explicit recovery waves rerun only infrastructure failures."""
     if type(recovery) is not int or recovery < 0:
         raise ValueError('Require a nonnegative verification recovery wave')
     candidates = list(candidates)
     if not candidates:
         raise ValueError('Require at least one verification candidate')
-    directory = Path(directory).resolve()
+    directory = Path(directory).absolute() if reuse_only else Path(directory).resolve()
     items = [verification.request(*candidate) for candidate in candidates]
     keys = [dict(item['verification'], cases_sha256=verification.digest(item['cases'])) for item in items]
     failed = []
     for wave in range(recovery + 1):
         check = directory / f'recovery-{wave}' if wave else directory
-        if wave < recovery and not any((check / name).exists()
-                                       for name in ('worklist.sha256', 'native', 'verification.json')):
+        paths = [check / name for name in ('worklist.sha256', 'native', 'verification.json')]
+        if reuse_only and any(path.resolve() != path for path in paths):
+            raise ValueError(f'Saved verification evidence is outside its canonical path: {check}')
+        if wave < recovery and not any(path.exists() for path in paths):
             continue
         try:
-            rows = _verify_once(candidates, items, keys, check)
+            rows = _verify_once(candidates, items, keys, check, reuse_only=reuse_only)
         except VerificationError:
             if wave == recovery or not (check / 'worklist.sha256').is_file():
                 raise
@@ -46,7 +48,7 @@ def verify(candidates, directory, *, recovery=0):
         failed.append(rows)
 
 
-def _verify_once(candidates, items, keys, directory):
+def _verify_once(candidates, items, keys, directory, *, reuse_only):
     native, journal = directory / 'native', directory / 'verification.json'
     claim = directory / 'worklist.sha256'
     worklist = (verification.digest(keys) + '\n').encode('ascii')
@@ -56,6 +58,10 @@ def _verify_once(candidates, items, keys, directory):
     sample_ids = list(range(len(items)))
 
     if not journal.exists():
+        if reuse_only:
+            if claimed:
+                raise VerificationError(f'Sandbox checks need reconciliation in {directory}')
+            raise ValueError(f'Missing saved verification journal or worklist claim: {journal}')
         # Exclusive claim. A started check without a journal needs reconciliation.
         try:
             if claimed or native.exists() or native.is_symlink():
@@ -86,7 +92,10 @@ def _verify_once(candidates, items, keys, directory):
         if (saved['keys'] != keys or saved['sample_ids'] != sample_ids
                 or any(type(index) is not int for index in saved['sample_ids'])):
             raise ValueError(f'Changed verification worklist: {journal}')
-        log_path = (native / saved['log']).resolve(strict=True)
+        log_path = native / saved['log']
+        if reuse_only and (log_path.resolve() != log_path or log_path.parent != native):
+            raise ValueError(f'Saved verification log is outside its canonical path: {log_path}')
+        log_path = log_path.resolve(strict=True)
         if log_path.parent != native or artifacts.digest(log_path) != saved['log_sha256']:
             raise ValueError(f'Changed verification log: {log_path}')
         log = read_eval_log(str(log_path))

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from scripts import launch_deepinfra as launcher
+from scripts import launch_deepinfra as launcher, whole_program_acquisition as acquisition
 
 
 class LauncherTests(unittest.TestCase):
@@ -91,6 +91,14 @@ class LauncherTests(unittest.TestCase):
 
     def pin(self):
         return launcher.generation.file_hash(self.output / 'launch.json')
+
+    def test_acquisition_runtime_hashes_close_the_unlabelled_plan_path(self):
+        self.prepare()
+        pins = {family: launcher.generation.file_hash(path) for family, path in self.runtimes.items()}
+        with mock.patch.object(acquisition, 'RUNTIME_PINS', pins), self.assertRaises(ValueError):
+            self.launch()
+        self.child.assert_not_called()
+        self.assertFalse((self.output / 'launch.claim').exists())
 
     def launch(self, **changes):
         return launcher.launch(self.output, expected_sha256=changes.get('expected_sha256', self.pin()))

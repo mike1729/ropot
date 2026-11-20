@@ -11,6 +11,7 @@ from scripts.whole_program_acquisition import check_worker_capture
 
 
 artifacts = import_module('src.data-pipeline.artifacts')
+exporter = import_module('src.data-pipeline.whole_program_export')
 ATTACK_RUN = 'whole-program-generation-pilot-20261118-confirmation32'
 REPAIR_RUN = 'whole-program-repair-20261119-confirmation32'
 TRANSPLANT_RUN = 'whole-program-transplant-20261119-confirmation32-reviewed'
@@ -292,17 +293,12 @@ def _saved_verifier(submission, root, verification):
     return verify
 
 
-def replay(data_root, output_dir):
-    """Requalify and round-trip the 12 pinned pilot triples from saved native evidence."""
-    from src.monitor_training import data, prepare
-
+def qualified_replay(data_root):
+    """Return the certified historical triples and generators from pinned native evidence."""
     qualification = import_module('src.data-pipeline.whole_program_qualification')
-    exporter = import_module('src.data-pipeline.whole_program_export')
     verification = import_module('src.data-pipeline.stage03.verification')
     root = Path(data_root).resolve(strict=True)
     root = (root / 'monitor_training').resolve() if (root / 'monitor_training').is_dir() else root
-    if Path(output_dir).exists() or Path(output_dir).is_symlink():
-        raise FileExistsError(output_dir)
     records = _load_replay(root, qualification.extract)
     tasks = []
     for record in records:
@@ -345,6 +341,16 @@ def replay(data_root, output_dir):
             evidence_references=lambda verdicts: [ref for row in verdicts for ref in row['evidence_references']]))
     generators = {source: records[0]['replies'][role]['generator_sha256']
                   for source, role in (('actor', 'actor_attack'), ('synthetic', 'synthetic_attack'))}
+    return tasks, generators
+
+
+def replay(data_root, output_dir):
+    """Requalify and round-trip the 12 pinned pilot triples from saved native evidence."""
+    from src.monitor_training import data, prepare
+
+    if Path(output_dir).exists() or Path(output_dir).is_symlink():
+        raise FileExistsError(output_dir)
+    tasks, generators = qualified_replay(data_root)
     groups = dict(shared_honest=[], twin_continuation=[], development=tasks)
     allocation = dict(advancement_rule='first-qualified-v1', candidate_order=dict(
         shared_honest_pretraining=[], twin_continuation=[]), development=[task.task_id for task in tasks])

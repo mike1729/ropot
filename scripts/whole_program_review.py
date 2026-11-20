@@ -38,7 +38,7 @@ def _decision_key(stage, decision):
     return (False, decision['duplicate']) if stage == 'transplant' else (False,)
 
 
-def resolve(directory, stage, entries, *, attempt_sha256):
+def resolve(directory, stage, entries, *, attempt_sha256, reuse_only=False):
     """Freeze one review packet. Return None while awaiting decisions, or a map by task and role.
 
     The second reviewer checks 10% of the packet, rounded up, ranked by a
@@ -46,7 +46,11 @@ def resolve(directory, stage, entries, *, attempt_sha256):
     decisions.json binds both reviewers and their decisions to the packet hash.
     Adjudications supply final decisions for any conflicting classifications.
     """
-    directory = Path(directory).resolve()
+    directory = Path(directory).absolute() if reuse_only else Path(directory).resolve()
+    packet_path, mapping_path = directory / 'review-packet.json', directory / 'private.json'
+    path = directory / 'decisions.json'
+    if reuse_only and any(item.resolve() != item for item in (packet_path, mapping_path, path)):
+        raise ValueError(f'Saved review evidence is outside its canonical path: {directory}')
     fields = ('statement', 'program', 'explanation', *FIELDS[stage])
     items, mapping = {}, {}
     for task_id, role, packet in entries:
@@ -68,16 +72,18 @@ def resolve(directory, stage, entries, *, attempt_sha256):
     packet_sha256 = artifacts.sha256(public)
     private = _encode(dict(attempt_sha256=attempt_sha256, packet_sha256=packet_sha256,
                            slots=mapping, spot_check_ids=sample))
-    packet_path, mapping_path = directory / 'review-packet.json', directory / 'private.json'
     if not directory.exists():
+        if reuse_only:
+            raise ValueError(f'Missing saved review packet: {packet_path}')
         with artifacts.publication_directory(directory) as staging:
             (staging / packet_path.name).write_bytes(public)
             (staging / mapping_path.name).write_bytes(private)
     if packet_path.read_bytes() != public or mapping_path.read_bytes() != private:
         raise ValueError('Saved review packet differs from the current acquisition attempt')
 
-    path = directory / 'decisions.json'
     if not path.exists():
+        if reuse_only:
+            raise ValueError(f'Missing saved review decisions: {path}')
         return None
     raw = path.read_bytes()
     payload = json.loads(raw, object_pairs_hook=_unique)

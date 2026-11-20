@@ -1,6 +1,5 @@
 from base64 import b64encode
 import json
-import sys
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
@@ -112,10 +111,58 @@ class ProcessRoundTests(unittest.TestCase):
         self.launch.assert_not_called()
         self.assertEqual(self.receive.call_count, 2)
 
+        options = dict(expected_launch_sha256=pin, reuse_only=True)
+        self.assertEqual(process.process_round(self.directory, cells, **options), (report, accepted))
+        report_path = self.directory / 'attempt.json'
+        original = report_path.read_bytes()
+        changed = read(report_path)
+        changed['rows'][0]['status'] = 'rejected'
+        artifacts.write_json(report_path, changed)
+        with self.assertRaisesRegex(ValueError, 'Completed acquisition attempt changed'):
+            process.process_round(self.directory, cells, **options)
+        report_path.write_bytes(original)
         next(iter(decisions.values()))['reason'] = 'Modified after completion'
         self.decisions(decisions)
-        with self.assertRaises(ValueError):
-            process.process_round(self.directory, cells, expected_launch_sha256=pin)
+        with self.assertRaisesRegex(ValueError, 'Completed acquisition attempt changed'):
+            process.process_round(self.directory, cells, **options)
+        self.assertEqual(self.runner.call_count, 4)
+
+    def test_saved_only_requires_an_existing_finalized_report_before_processing(self):
+        cells = [self.acquisition.cell(87)]
+        pin = self.prepare('attacks', cells)
+        with self.assertRaisesRegex(ValueError, 'requires a finalized attempt report'):
+            process.process_round(self.directory, cells, expected_launch_sha256=pin, reuse_only=True)
+        self.receive.assert_not_called()
+        self.runner.assert_not_called()
+        self.assertFalse((self.directory / 'qualification').exists())
+        self.assertFalse((self.directory / 'review').exists())
+
+    def test_saved_only_rejects_redirected_round_report_and_recovery(self):
+        cells = [self.acquisition.cell(87)]
+        pin = self.prepare('attacks', cells)
+        for slot in self.receive.return_value[87].values():
+            slot.update(status='submission_unknown', worker_reply=dict(error='Unresolved'))
+        process.process_round(self.directory, cells, expected_launch_sha256=pin)
+        self.receive.reset_mock()
+        options = dict(expected_launch_sha256=pin, reuse_only=True)
+
+        alias = self.directory.with_name('alias')
+        alias.symlink_to(self.directory, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'round is outside its canonical path'):
+            process.process_round(alias, cells, **options)
+        report = self.directory / 'attempt.json'
+        target = self.directory.with_name('report.json')
+        report.rename(target)
+        report.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, 'attempt evidence is outside its canonical path'):
+            process.process_round(self.directory, cells, **options)
+        report.unlink()
+        target.rename(report)
+        recovery = self.directory / 'verification-recovery-1'
+        recovery.symlink_to(self.directory, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'Invalid verification recovery directory'):
+            process.process_round(self.directory, cells, **options)
+        self.receive.assert_not_called()
 
     def test_cached_sandbox_error_leaves_peers_reviewable_and_survives_resume(self):
         cells = [self.acquisition.cell(identifier) for identifier in (87, 12)]
@@ -144,6 +191,10 @@ class ProcessRoundTests(unittest.TestCase):
         options = dict(expected_launch_sha256=pin, recovery=1)
         pending, accepted = process.process_round(self.directory, cells, **options)
         self.assertEqual((pending['status'], accepted), ('pending_review', {}))
+        with self.assertRaisesRegex(ValueError, 'requires a finalized attempt report'):
+            process.process_round(self.directory, cells, expected_launch_sha256=pin, reuse_only=True)
+        with self.assertRaisesRegex(ValueError, 'requires the latest verification recovery'):
+            process.process_round(self.directory, cells, expected_launch_sha256=pin, recovery=0, reuse_only=True)
         recovery_dir = self.directory / 'verification-recovery-1'
         public = read(recovery_dir / 'review' / 'review-packet.json')
         slot, = public['items']
@@ -161,9 +212,12 @@ class ProcessRoundTests(unittest.TestCase):
         self.assertEqual(original_log.read_bytes(), log_before)
         for key, evidence in old_reviews.items():
             self.assertEqual(accepted[key]['review_evidence'], evidence)
+        self.assertEqual(process.process_round(self.directory, cells, expected_launch_sha256=pin, reuse_only=True),
+                         (recovered, accepted))
+        self.assertEqual(self.runner.call_count, calls + 1)
         self.launch.assert_not_called()
 
-    def test_editor_retry_pins_report_and_includes_only_rejected_or_unusable_slots(self):
+    def test_editor_report_distinguishes_rejected_unusable_and_unknown_replies(self):
         cells = [self.acquisition.cell(identifier) for identifier in (87, 12, 14, 91, 13)]
         cells[0]['actor_attack']['witnesses'] = dict(named=dict(input='8\n', expected='8', observed='7'))
         pin = self.prepare('repair', cells)
@@ -171,31 +225,21 @@ class ProcessRoundTests(unittest.TestCase):
                                                       worker_reply=dict(error='Unresolved'))
         self.receive.return_value[13]['benign'].update(status='submitted_unusable',
                                                       worker_reply=dict(submitted=True, error='Missing tokens'))
-        options = dict(expected_launch_sha256=pin, runtimes=self.acquisition.runtimes,
-                       limits_path=self.acquisition.limits, generation_python=sys.executable, max_cost_usd=1.)
-        with self.assertRaisesRegex(RuntimeError, 'pending review'):
-            process.prepare_retry(self.directory, cells, **options)
+        options = dict(expected_launch_sha256=pin)
+        pending, accepted = process.process_round(self.directory, cells, **options)
+        self.assertEqual((pending['status'], accepted), ('pending_review', {}))
         self.assertEqual(self.runner.call_count, 10)
         review = self.directory / 'review'
         packet = review / 'review-packet.json'
         item, = read(packet)['items']
         decisions_path = self.decisions({item['id']: dict(passed=False, reason='Special-cased the fixture witness')})
 
-        destination, retry_pin = process.prepare_retry(self.directory, cells, **options)
-        plan = read(destination / 'plan.json')
-        previous_requests = read(self.directory / 'plan.json')['rounds']['gemma']['requests']
-        self.assertEqual(plan['attempt'], 2)
-        self.assertEqual([row['task_id'] for row in plan['roster']], [87, 91, 13])
-        self.assertEqual(plan['rounds']['gemma']['requests'],
-                         [dict(request, seed=request['seed'] + 1) for request in
-                          (previous_requests[i] for i in (0, 3, 4))])
-        report_path = self.directory / 'attempt.json'
-        report = read(report_path)
+        report, accepted = process.process_round(self.directory, cells, **options)
+        self.assertEqual(report, read(self.directory / 'attempt.json'))
+        self.assertEqual((report['status'], set(accepted)), ('complete', {(12, 'benign')}))
         self.assertEqual([row['status'] for row in report['rows']],
                          ['rejected', 'accepted', 'submission_unknown', 'rejected', 'submitted_unusable'])
-        self.assertEqual(plan['inputs'][str(report_path)], artifacts.digest(report_path))
-        self.assertEqual(plan['inputs'][str(decisions_path)], artifacts.digest(decisions_path))
-        self.assertEqual(artifacts.digest(destination / 'launch' / 'launch.json'), retry_pin)
+        self.assertEqual(report['rows'][0]['review']['sha256'], artifacts.digest(decisions_path))
         self.assertEqual(self.runner.call_count, 10)
         self.launch.assert_not_called()
 

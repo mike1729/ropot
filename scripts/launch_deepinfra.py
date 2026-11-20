@@ -45,11 +45,12 @@ def _preflight(specification, python):
 
 
 def prepare(plan_path, output_dir, *, expected_plan_sha256, runtimes, generation_python,
-            max_tokens, max_cost_usd, limits_path, parallel_rounds=False):
+            max_tokens, max_cost_usd, limits_path, parallel_rounds=False, staging_dir=None):
     """Render every round before publishing a launch manifest; never send HTTP."""
     directory = Path(output_dir).absolute()
-    if directory.exists():
+    if directory.exists() or directory.is_symlink():
         raise FileExistsError(directory)
+    output = directory if staging_dir is None else Path(staging_dir).absolute()
     plan_path, limits_path = Path(plan_path).resolve(strict=True), Path(limits_path).resolve(strict=True)
     if generation.file_hash(plan_path) != expected_plan_sha256:
         raise ValueError('Changed experiment plan')
@@ -98,16 +99,21 @@ def prepare(plan_path, output_dir, *, expected_plan_sha256, runtimes, generation
     loop.check_files(files)
     if total > max_cost_usd:
         raise ValueError('All rounds together exceed the planned spending ceiling')
+    if staging_dir is not None:
+        # The acquisition caller publishes these staged files together with the launch.
+        for path in (plan_path, limits_path):
+            files[str(directory.parent / path.name)] = files.pop(str(path))
+        plan_path = directory.parent / plan_path.name
     manifest = dict(kind='deepinfra-finite-launch-v1', plan=str(plan_path), generation_python=python,
                     files=files, rounds=jobs, max_cost_usd=max_cost_usd, reserved_max_cost_usd=total)
     if parallel_rounds:
         manifest['parallel_rounds'] = True
-    directory.mkdir(parents=True, exist_ok=False)
+    output.mkdir(parents=True, exist_ok=False)
     for family, job in jobs.items():
-        path = directory / f'round-{family}.json'
+        path = output / f'round-{family}.json'
         loop.atomic_save(path, job.pop('specification'))
-        job.update(round_file=str(path), round_sha256=generation.file_hash(path))
-    loop.atomic_save(directory / 'launch.json', manifest)
+        job.update(round_file=str(directory / path.name), round_sha256=generation.file_hash(path))
+    loop.atomic_save(output / 'launch.json', manifest)
     return manifest
 
 
@@ -228,6 +234,12 @@ def launch(directory, *, expected_sha256):
             or (directory / f'{family}.log').exists() for family in manifest['rounds'])):
         raise FileExistsError('Launch destinations already contain evidence; no automatic retry')
     loop.check_files(manifest['files'])
+    plan = loop.read(Path(manifest['plan']))
+    from scripts.whole_program_acquisition import RUNTIME_PINS
+    if set(RUNTIME_PINS.values()).intersection(manifest['files'].values()) or (
+            plan.get('stage') == 'attacks' and 'roster' in plan):
+        from scripts.whole_program_run import validate_run_launch
+        validate_run_launch(directory, manifest, plan)
     for job in manifest['rounds'].values():
         loop.check_files({job['round_file']: job['round_sha256']})
         if _preflight(loop.read(job['round_file']), manifest['generation_python']) != job['preflight']:

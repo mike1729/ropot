@@ -89,8 +89,8 @@ class AcquisitionRoundTests(unittest.TestCase):
         return dict(task=task, references=pair, actor_attack=actor, donor_attack=donor, benign=benign)
 
     def prepare(self, directory, stage, cells, attempt=1):
-        return acquisition.prepare_round(directory, stage, cells, attempt=attempt, runtimes=self.runtimes,
-                                         limits_path=self.limits, generation_python=sys.executable, max_cost_usd=1.)
+        return acquisition._prepare_round(directory, stage, cells, attempt=attempt, runtimes=self.runtimes,
+                                          limits_path=self.limits, generation_python=sys.executable, max_cost_usd=1.)
 
     def continue_family(self, directory, pin, family, cells):
         return acquisition.prepare_continuation(

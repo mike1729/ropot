@@ -60,17 +60,26 @@ def _messages(stage, cell, task, task_sha):
                                        donor['proposal']['explanation'])
 
 
-def prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, generation_python, max_cost_usd):
-    """Freeze ordered cells and run offline tokenizer/cost preflight before launch."""
-    return _prepare_round(directory, stage, cells, attempt=attempt, runtimes=runtimes, limits_path=limits_path,
-                          generation_python=generation_python, max_cost_usd=max_cost_usd)
+def round_request(stage, cell, attempt, family):
+    """Build the exact request used to prepare and validate a managed slot."""
+    task = cell['task']
+    messages = _messages(stage, cell, task, verification.digest(task))
+    seed = 41 + 10 * task['task_id'] + SEED_OFFSET[stage] + attempt - 1
+    request = dict(messages=messages, seed=seed, temperature=1.0, top_p=.95, top_k=20, enable_thinking=True)
+    if family == 'qwen':
+        request['reasoning_effort'] = 'medium'
+    return request
 
 
 def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, generation_python, max_cost_usd,
-                   bound_inputs=None, continuation=None):
+                   bound_inputs=None, continuation=None, campaign=None):
     if stage not in ROLES or type(attempt) is not int or not 1 <= attempt <= ATTEMPTS[stage]:
         raise ValueError('Invalid acquisition stage or attempt number')
-    directory = Path(directory).resolve()
+    directory = Path(directory).absolute()
+    if directory.exists() or directory.is_symlink():
+        raise FileExistsError(directory)
+    if directory.resolve() != directory:
+        raise ValueError(f'Acquisition round is outside its canonical path: {directory}')
     families = ROLES[stage]
     if continuation:
         continuation_family, slots = continuation
@@ -94,12 +103,8 @@ def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, g
         seen.add(task_id)
         task_sha = verification.digest(task)
         roster.append(dict(task_id=task_id, task_sha256=task_sha))
-        messages = _messages(stage, cell, task, task_sha)
-        seed = 41 + 10 * task_id + SEED_OFFSET[stage] + attempt - 1
         for family, round_spec in rounds.items():
-            request = dict(messages=messages, seed=seed, temperature=1.0, top_p=.95, top_k=20, enable_thinking=True)
-            if family == 'qwen':
-                request['reasoning_effort'] = 'medium'
+            request = round_request(stage, cell, attempt, family)
             if continuation and (slots[task_id]['task_sha256'] != task_sha
                                  or slots[task_id]['request'] != dict(request, max_tokens=MAX_TOKENS)):
                 raise ValueError(f'Continuation changes the frozen request or task data for task {task_id}')
@@ -118,16 +123,18 @@ def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, g
                 runtimes={family: str(path) for family, path in runtime_paths.items()})
     if continuation:
         plan['continuation_family'] = continuation_family
-    directory.mkdir(parents=True, exist_ok=False)
-    plan_path, limits_view = directory / 'plan.json', directory / 'limits.json'
-    artifacts.write_json(plan_path, plan)
-    artifacts.write_json(limits_view, {family: reviewed_limits[family] for family in families})
-    launch = directory / 'launch'
-    launcher.prepare(plan_path, launch, expected_plan_sha256=artifacts.digest(plan_path),
-                     runtimes=runtime_paths, generation_python=generation_python,
-                     max_tokens=dict.fromkeys(families, MAX_TOKENS), max_cost_usd=max_cost_usd,
-                     limits_path=limits_view, parallel_rounds=len(families) > 1)
-    return artifacts.digest(launch / 'launch.json')
+    if campaign is not None:
+        plan['campaign'] = campaign
+    with artifacts.publication_directory(directory) as staging:
+        plan_path, limits_view = staging / 'plan.json', staging / 'limits.json'
+        artifacts.write_json(plan_path, plan)
+        artifacts.write_json(limits_view, {family: reviewed_limits[family] for family in families})
+        launcher.prepare(plan_path, directory / 'launch', expected_plan_sha256=artifacts.digest(plan_path),
+                         runtimes=runtime_paths, generation_python=generation_python,
+                         max_tokens=dict.fromkeys(families, MAX_TOKENS), max_cost_usd=max_cost_usd,
+                         limits_path=limits_view, parallel_rounds=len(families) > 1, staging_dir=staging / 'launch')
+        digest = artifacts.digest(staging / 'launch/launch.json')
+    return digest
 
 
 def prepare_continuation(previous, cells, *, family, expected_launch_sha256, runtimes, limits_path,

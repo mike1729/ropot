@@ -205,12 +205,16 @@ def _reviewed_fault(task, attack, witness):
 
 
 def _write(root, path, value):
-    artifacts.write_json(root / path, value)
+    if isinstance(value, bytes):
+        json.loads(value)
+        (root / path).write_bytes(value)
+    else:
+        artifacts.write_json(root / path, value)
     return dict(path=path, sha256=artifacts.digest(root / path))
 
 
 def publish(output_dir, groups, *, allocation, recipe, generators, upstream_version, selection_failures,
-            validate_export=None, replay_task_ids=()):
+            validate_export=None, replay_task_ids=(), failure_reasons=None):
     """Publish certified triples as one immutable training export."""
     output_dir = Path(output_dir)
     if output_dir.exists() or output_dir.is_symlink():
@@ -227,6 +231,8 @@ def publish(output_dir, groups, *, allocation, recipe, generators, upstream_vers
                         allocation=_write(root, "allocation.json", allocation),
                         generation_recipe=_write(root, "generation-recipe.json", recipe),
                         generators=generators, selection_failures=selection_failures, groups={})
+        if failure_reasons is not None:
+            manifest["failure_reasons"] = _write(root, "failure-reasons.json", failure_reasons)
         for name, tasks in groups.items():
             manifest["groups"][name] = entries = []
             for task in tasks:

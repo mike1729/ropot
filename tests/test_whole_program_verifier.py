@@ -38,11 +38,26 @@ class VerificationJournalTests(unittest.TestCase):
         self.assertEqual([row['status'] for row in initial], ['passed', 'failed'])
         self.reader.assert_not_called()
         self.log.samples.reverse()
-        self.assertEqual(journal.verify(self.candidates, self.directory), initial)
+        self.assertEqual(journal.verify(self.candidates, self.directory, reuse_only=True), initial)
         self.reader.assert_called_once_with(str(self.native_path))
         refs = journal.evidence_references(initial)
         self.assertEqual([ref['sample_id'] for ref in refs], [0, 1])
         self.assertEqual({ref['sha256'] for ref in refs}, {journal.artifacts.digest(self.native_path)})
+        self.runner.assert_called_once()
+
+    def test_saved_only_rejects_redirected_check_journal_and_native_log(self):
+        journal.verify(self.candidates, self.directory)
+        paths = [self.directory, self.directory / 'verification.json', self.native_path.parent, self.native_path]
+        for path in paths:
+            with self.subTest(path=path):
+                target = self.directory.with_name('other-check')
+                path.rename(target)
+                path.symlink_to(target, target_is_directory=target.is_dir())
+                with self.assertRaisesRegex(ValueError, 'Saved verification .* is outside its canonical path'):
+                    journal.verify(self.candidates, self.directory, reuse_only=True)
+                path.unlink()
+                target.rename(path)
+        self.reader.assert_not_called()
         self.runner.assert_called_once()
 
     def test_changed_worklists_or_native_bytes_cannot_reuse_saved_checks(self):
@@ -93,15 +108,24 @@ class VerificationJournalTests(unittest.TestCase):
         for recovery in (0, 1):
             with self.assertRaisesRegex(qualification.VerificationError, 'need reconciliation'):
                 journal.verify(self.candidates, self.directory, recovery=recovery)
+        with self.assertRaisesRegex(ValueError, 'Missing saved verification journal or worklist claim'):
+            journal.verify(self.candidates, self.directory, reuse_only=True)
         self.assertEqual(self.native_path.read_bytes(), b'interrupted capture')
+        self.runner.assert_not_called()
+
+    def test_saved_only_without_evidence_fails_closed_before_creating_anything(self):
+        for recovery in (0, 1):
+            with self.assertRaisesRegex(ValueError, 'Missing saved verification journal or worklist claim'):
+                journal.verify(self.candidates, self.directory, recovery=recovery, reuse_only=True)
+        self.assertFalse(self.directory.exists())
         self.runner.assert_not_called()
 
     def test_sandbox_startup_failure_keeps_same_slot_error_on_resume(self):
         self.runner.side_effect = RuntimeError('Docker startup failed')
         reasons = []
-        for _ in range(2):
+        for reuse_only in (False, True):
             with self.assertRaises(qualification.VerificationError) as error:
-                journal.verify(self.candidates, self.directory)
+                journal.verify(self.candidates, self.directory, reuse_only=reuse_only)
             reasons.append(str(error.exception))
         self.assertEqual(*reasons)
         self.runner.assert_called_once()

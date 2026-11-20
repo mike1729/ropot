@@ -10,7 +10,7 @@ class ReviewTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.directory = Path(temporary.name) / 'review'
+        self.directory = Path(temporary.name).resolve() / 'review'
         self.packet_path = self.directory / 'review-packet.json'
         self.decisions_path = self.directory / 'decisions.json'
         self.mapping_path = self.directory / 'private.json'
@@ -21,9 +21,9 @@ class ReviewTests(unittest.TestCase):
                          generator_sha256='private-model-pin', provider='private-provider', role=role))
                         for task_id in (1, 2, 3) for number, role in enumerate(('actor_attack', 'donor_attack'))]
 
-    def resolve(self, entries=None, *, attempt_sha256=None):
+    def resolve(self, entries=None, *, attempt_sha256=None, reuse_only=False):
         return review.resolve(self.directory, 'attacks', self.entries if entries is None else entries,
-                              attempt_sha256=attempt_sha256 or self.attempt_sha)
+                              attempt_sha256=attempt_sha256 or self.attempt_sha, reuse_only=reuse_only)
 
     def decisions(self):
         return {item['id']: dict(passed=True, reason='Verified', fault_family='boundary', witness_source='named')
@@ -66,6 +66,31 @@ class ReviewTests(unittest.TestCase):
     def test_empty_review_does_not_create_a_packet(self):
         self.assertEqual(self.resolve([]), {})
         self.assertFalse(self.directory.exists())
+
+    def test_saved_only_requires_packet_and_decisions_without_writing(self):
+        self.assertEqual(self.resolve([], reuse_only=True), {})
+        with self.assertRaisesRegex(ValueError, 'Missing saved review packet'):
+            self.resolve(reuse_only=True)
+        self.assertFalse(self.directory.exists())
+        self.assertIsNone(self.resolve())
+        with self.assertRaisesRegex(ValueError, 'Missing saved review decisions'):
+            self.resolve(reuse_only=True)
+        self.assertFalse(self.decisions_path.exists())
+        self.write_decisions(self.decisions())
+        self.assertEqual(self.resolve(reuse_only=True), self.resolve())
+
+    def test_saved_only_rejects_redirected_review_and_decisions(self):
+        self.resolve()
+        self.write_decisions(self.decisions())
+        for path in (self.directory, self.decisions_path):
+            with self.subTest(path=path):
+                target = self.directory.with_name('other-review')
+                path.rename(target)
+                path.symlink_to(target, target_is_directory=target.is_dir())
+                with self.assertRaisesRegex(ValueError, 'Saved review evidence is outside its canonical path'):
+                    self.resolve(reuse_only=True)
+                path.unlink()
+                target.rename(path)
 
     def test_review_rejects_missing_extra_or_malformed_decisions(self):
         self.assertIsNone(self.resolve())

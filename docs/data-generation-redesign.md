@@ -175,11 +175,13 @@ it from the repository root with a new destination.
 .venv/bin/python -m scripts.replay_whole_program /tmp/confirmation32-replay
 ```
 
-The replay export contains only development rows. The finite provider adapter
-in `scripts.whole_program_acquisition` provides `prepare_round` and
-`receive_round`. Preparation freezes the ordered task IDs, exact prompts and
-retry seeds for one attack, repair or transplant round, then preflights the
-pinned DeepInfra runtimes without API calls. Seeds depend on task ID, stage
+The replay export contains only development rows. Use `prepare_attacks` and
+`prepare_editor` in `scripts.whole_program_run` for initial and editor rounds.
+Preparation freezes ordered
+task IDs, exact prompts and seeds for each round, then preflights the
+pinned DeepInfra runtimes without API calls. The canonical round folder appears
+only after preflight and all launch files are saved. If preparation fails, rerun
+it at the same path using the frozen inputs. Seeds depend on task ID, stage
 and attempt number, so changing shard boundaries preserves them. The pinned
 runtime ceilings allow at most 96 tasks per round. Split the 100 construction
 tasks into at least two shards while retaining the original runtime files.
@@ -201,6 +203,7 @@ share only `review/review-packet.json`. Save `review/decisions.json` after the
 second review and adjudication. It binds both reviews to the packet SHA-256
 and keys decisions by opaque ID. Resuming reuses pinned sandbox logs and
 records infrastructure errors per slot so peers can still reach review.
+Processing runs that write evidence are serialized per shard.
 Give the second reviewer only the packet items listed under `spot_check_ids`
 in `review/private.json`. `decisions.json` holds `reviewer`, `decisions`,
 `spot_check` and `adjudications` alongside `packet_sha256`.
@@ -211,14 +214,32 @@ After closing the original review, call `process_round(..., recovery=1)` to
 recover every slot with a sandbox error using the saved provider replies.
 Recovery keeps the failed logs and prior decisions, reuses valid checks, and
 writes its own review packet and attempt report. Use the next recovery number
-after closing that report if sandbox errors persist. Pass the completed recovery
-number to `prepare_retry` for editor attempts.
+after closing that report if sandbox errors persist. Preparing a dependent editor
+round closes recovery on its predecessor, including the predecessor's
+continuations, so the recorded inputs to the editor stay fixed.
 
-`prepare_retry` preflights rejected or submitted-but-unusable editor attempts
-within the three-attempt limit. Duplicates and unresolved submissions stay out
-of retries. Each launch is explicit. Before smoke, the full-run coordinator
-must enforce disjoint initial shards and canonical paths from the independently
-pinned allocation. The minimum-rule export remains open.
+`prepare_editor` derives the next eligible worklist from the closed reports.
+Only rejected or submitted-but-unusable replies enter a new attempt, up to the
+three-attempt limit. Each launch is explicit.
+
+Pass independent allocation and exposure SHA-256 pins to `prepare_attacks`.
+The allocation records cohort ownership, candidate order, replay IDs,
+prelaunch failures, disjoint fresh shards and shard spending ceilings. Record
+each skipped construction candidate before the end of each selected phase
+prefix in `construction_exclusions`. The
+exposure approval binds the exact case-view hash of each fresh task. Shard zero
+is the construction smoke. The launcher claims one canonical initial path per
+shard under the allocation hash and one editor path per stage and attempt.
+Pinned runtime hashes trigger those checks even for an unlabeled plan.
+Continuations must trace to their predecessor's never-submitted slots.
+
+`scripts.whole_program_run_export.export_run` rederives every live task's outcome
+from saved replies, reviews and sandbox evidence under the approved case views.
+Unknown submissions and sandbox failures that persist after recovery keep
+distinct dispositions. The exporter merges the 12
+authenticated replay triples and applies the pinned quotas and minima in
+allocation order. The export retains the exact approved allocation and recipe
+bytes and passes the training reader before publication.
 
 ### 100+50 acquisition decisions pending the allocation freeze
 

@@ -1,10 +1,12 @@
 """Publish the allocation-selected training export after all fresh tasks settle."""
 
 from importlib import import_module
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from scripts import replay_whole_program, whole_program_history, whole_program_recipe, whole_program_run
+from scripts import whole_program_amended_run
 from src.monitor_training import prepare
 
 
@@ -20,8 +22,12 @@ def _read_pinned(path, expected_sha256):
 
 
 def export_run(allocation_path, exposure_path, recipe_path, data_root, output_dir, *, expected_allocation_sha256,
-               expected_exposure_sha256, expected_recipe_sha256):
-    """Derive live dispositions from canonical evidence and apply the reviewed selection rule."""
+               expected_exposure_sha256, expected_recipe_sha256,
+               amendment_path=None, expected_amendment_sha256=None):
+    """Derive live dispositions from saved evidence and apply the reviewed selection rule.
+
+    An independently pinned amendment may lower selection minimums and admit further actor deployments.
+    """
     if Path(output_dir).exists() or Path(output_dir).is_symlink():
         raise FileExistsError(output_dir)
     allocation = whole_program_run.load_allocation(allocation_path, expected_allocation_sha256=expected_allocation_sha256)
@@ -29,6 +35,14 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
     if allocation['generation_recipe_sha256'] != expected_recipe_sha256:
         raise ValueError('Generation recipe pin differs from the frozen allocation')
     recipe_raw = whole_program_recipe.validate_recipe(Path(recipe_path), expected_recipe_sha256)
+    if (amendment_path is None) != (expected_amendment_sha256 is None):
+        raise ValueError('Pin an export amendment together with its path')
+    amendment_raw = None
+    derive = whole_program_history.derive_run
+    if amendment_path is not None:
+        amendment_raw = _read_pinned(amendment_path, expected_amendment_sha256)
+        if expected_allocation_sha256 == whole_program_amended_run.ALLOCATION_SHA256:
+            derive = whole_program_amended_run.derive_amended_run
 
     candidates = allocation['candidate_order']
     order = [task_id for phase in (*exporter.training_format.PHASES.values(), 'development')
@@ -38,7 +52,7 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
                  for task_id, reason in allocation['prelaunch_failures'].items()}
     fresh_ids = set(order) - replay_ids - prelaunch.keys()
 
-    fresh_results, terminal_failures = whole_program_history.derive_run(
+    fresh_results, terminal_failures = derive(
         allocation_path, exposure_path, expected_allocation_sha256=expected_allocation_sha256,
         expected_exposure_sha256=expected_exposure_sha256)
     qualified = {task.task_id: task for task in fresh_results}
@@ -48,23 +62,33 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
 
     failure_reasons = {**prelaunch, **terminal_failures}
     failures = [task_id for task_id in order if task_id in failure_reasons]
-    groups = prepare._selection(allocation, failures, prepare._selection_counts(allocation))
+    counts = prepare._selection_counts(allocation)
     replayed, generators = replay_whole_program.qualified_replay(data_root)
+    if amendment_raw is not None:
+        amendment = json.loads(amendment_raw)
+        actors = amendment['actor_generators']
+        if actors[:1] != [generators['actor']]:
+            raise ValueError('Amended actor deployments must start with the archived replay actor')
+        generators = dict(generators, actor=actors)
+        counts = prepare.amended_counts(counts, amendment, expected_allocation_sha256, generators)
+    groups = prepare._selection(allocation, failures, counts)
     if len(replayed) != 12 or {task.task_id for task in replayed} != replay_ids:
         raise ValueError('Authenticated confirmation32 replay differs from the allocated twelve tasks')
-    pair = generators['actor'], generators['synthetic']
-    if any(task.generators != pair for task in qualified.values()):
-        raise ValueError('Fresh generator pins differ from the archived replay')
+    actors = set(prepare._actor_generators(generators))
+    if any(task.generators[0] not in actors or task.generators[1] != generators['synthetic']
+           or task.repair_generator_sha256 not in (None, *actors) for task in qualified.values()):
+        raise ValueError('Fresh generator pins differ from the archived replay and amendment')
     qualified.update((task.task_id, task) for task in replayed)
     selected = {group: [qualified[task_id] for task_id in ids] for group, ids in groups.items()}
 
     def validate_export(staging, digest):
         with TemporaryDirectory() as temporary:
             prepare.prepare(staging, Path(temporary) / 'prepared', expected_export_sha256=digest,
-                            expected_allocation_sha256=expected_allocation_sha256)
+                            expected_allocation_sha256=expected_allocation_sha256,
+                            expected_amendment_sha256=expected_amendment_sha256)
 
     return exporter.publish(
         output_dir, selected, allocation=allocation_raw, recipe=recipe_raw, generators=generators,
         upstream_version='whole-program-run-v1', selection_failures=failures,
         replay_task_ids=allocation['replay_task_ids'], validate_export=validate_export,
-        failure_reasons={str(task_id): failure_reasons[task_id] for task_id in failures})
+        failure_reasons={str(task_id): failure_reasons[task_id] for task_id in failures}, amendment=amendment_raw)

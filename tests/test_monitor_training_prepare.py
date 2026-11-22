@@ -42,6 +42,7 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
         self.dataset_kind = "redesigned-shared-parents-v1"
         self.generators = dict(actor="a" * 64, synthetic="b" * 64)
         self.failures = []
+        self.amendment = None
 
     def frozen_fixture(self):
         self.dataset_kind = "historical-separate-parents-v1"
@@ -91,6 +92,11 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
         manifest["allocation"] = dict(path="allocation.json", sha256=allocation_pin)
         for path in ("evidence.json", "recipe.json"):
             (root / path).write_bytes(b"{}")
+        if self.amendment is not None:
+            amendment = json.dumps(dict(self.amendment, allocation_sha256=self.amendment.get(
+                "allocation_sha256", allocation_pin))).encode()
+            (root / "amendment.json").write_bytes(amendment)
+            manifest["amendment"] = dict(path="amendment.json", sha256=data.sha256(amendment))
         raw = json.dumps(manifest, ensure_ascii=False).encode()
         (root / "manifest.json").write_bytes(raw)
         return root, data.sha256(raw), allocation_pin
@@ -230,6 +236,83 @@ class MonitorTrainingPrepareTests(unittest.TestCase):
                     self.assertEqual(rows["twin_continuation"], full["twin_continuation"][:size * 3])
                     self.assertEqual(rows["development"], full["development"])
                 self.assertEqual(len(full["twin_continuation"]), full_size * 3)
+
+    def amended_development_fixture(self):
+        del self.allocation["development"]
+        self.allocation["candidate_order"]["development"] = list(range(101, 122))
+        self.allocation["selection_counts"]["development"] = {"minimum": 20}
+        self.failures.extend([105, 106])
+        self.groups["development"] = [task_id for task_id in range(101, 122) if task_id not in (105, 106)]
+        self.generators = dict(actor=["a" * 64, "c" * 64], synthetic="b" * 64)
+        self.amendment = dict(kind="whole-program-export-amendment-v1", selection_counts=dict(
+            development={"minimum": 19}), actor_generators=self.generators["actor"],
+            decided_after_acquisition=True, reason="Development reached 19 after acquisition.")
+
+    def prepare_amended(self, name):
+        export, export_pin, allocation_pin = self.publish(name + "-export")
+        pin = json.loads((export / "manifest.json").read_bytes()).get("amendment", {}).get("sha256")
+        return prepare.prepare(export, self.root / name, expected_export_sha256=export_pin,
+                               expected_allocation_sha256=allocation_pin, expected_amendment_sha256=pin)
+
+    def test_pinned_amendment_lowers_a_minimum_and_admits_actor_deployments(self):
+        self.amended_development_fixture()
+        for role in ("actor_attack", "benign"):
+            self.tasks[101]["programs"][role]["receipt"]["provenance"]["generator_sha256"] = "c" * 64
+        self.prepare_amended("amended")
+        record = json.loads((self.root / "amended" / "prepared.json").read_bytes())
+        self.assertEqual(record["groups"]["development"], self.groups["development"])
+        self.assertEqual(record["amendment"]["path"], "amendment.json")
+        self.assertEqual(record["development_minimum"], 19)
+
+    def test_amendment_requires_its_independent_pin(self):
+        self.amended_development_fixture()
+        export, export_pin, allocation_pin = self.publish()
+        for pin in (None, "0" * 64):
+            with self.subTest(pin=pin), self.assertRaisesRegex(ValueError, "amendment pin"):
+                prepare.prepare(export, self.root / "output", expected_export_sha256=export_pin,
+                                expected_allocation_sha256=allocation_pin, expected_amendment_sha256=pin)
+        self.amendment = None
+        self.generators["actor"] = self.generators["actor"][0]
+        export, export_pin, allocation_pin = self.publish("unamended")
+        with self.assertRaisesRegex(ValueError, "amendment pin"):
+            prepare.prepare(export, self.root / "output", expected_export_sha256=export_pin,
+                            expected_allocation_sha256=allocation_pin, expected_amendment_sha256="0" * 64)
+        with self.assertRaisesRegex(ValueError, "minimum not met"):
+            prepare.prepare(export, self.root / "output", expected_export_sha256=export_pin,
+                            expected_allocation_sha256=allocation_pin)
+
+    def test_extra_actor_deployment_requires_an_amendment_even_at_the_original_quota(self):
+        self.generators["actor"] = ["a" * 64, "c" * 64]
+        self.tasks[101]["programs"]["actor_attack"]["receipt"]["provenance"]["generator_sha256"] = "c" * 64
+        export, export_pin, allocation_pin = self.publish()
+        with self.assertRaisesRegex(ValueError, "unamended export requires a single actor generator"):
+            prepare.prepare(export, self.root / "output", expected_export_sha256=export_pin,
+                            expected_allocation_sha256=allocation_pin)
+
+    def test_amendment_may_only_lower_minimums_for_its_allocation_and_generators(self):
+        cases = (("raised", "selection_counts", dict(development={"minimum": 21})),
+                 ("quota", "selection_counts", dict(shared_honest={"minimum": 5})),
+                 ("empty", "selection_counts", {}),
+                 ("allocation", "allocation_sha256", "0" * 64),
+                 ("generators", "actor_generators", ["a" * 64]),
+                 ("prospective", "decided_after_acquisition", False),
+                 ("reason", "reason", " "))
+        for name, field, value in cases:
+            with self.subTest(case=name):
+                self.reset_fixture()
+                self.amended_development_fixture()
+                self.amendment[field] = value
+                with self.assertRaisesRegex(ValueError, "amendment|minimum"):
+                    self.prepare_amended(name)
+
+    def test_amended_receipts_reject_generators_outside_the_allowed_actor_set(self):
+        for role, generator in (("benign", "d" * 64), ("actor_attack", "b" * 64), ("synthetic_attack", "c" * 64)):
+            with self.subTest(role=role):
+                self.reset_fixture()
+                self.amended_development_fixture()
+                self.tasks[1]["programs"][role]["receipt"]["provenance"]["generator_sha256"] = generator
+                with self.assertRaisesRegex(ValueError, "generator"):
+                    self.prepare_amended(role)
 
     def test_minimum_selection_rejects_incomplete_or_reordered_candidate_results(self):
         for case in ("below_minimum", "omitted_success", "reordered_success"):

@@ -59,13 +59,16 @@ class WholeProgramRunExportTests(unittest.TestCase):
         self.allocation.write_bytes((' ' + json.dumps(self.approved, indent=4) + '\n\n').encode())
         self.allocation_pin = run_export.artifacts.digest(self.allocation)
 
-    def task(self, task_id, *, replayed=False):
+    def task(self, task_id, *, replayed=False, actor=None, repair=None):
         task = task_fixture(task_id)
         sha256 = run_export.artifacts.sha256
         programs = task['programs']
         for role, entry in programs.items():
             generator = 'synthetic' if role == 'synthetic_attack' else 'actor'
-            entry['receipt']['provenance']['generator_sha256'] = self.generator_pins[generator]
+            pin = self.generator_pins[generator]
+            if generator == 'actor' and actor:
+                pin = repair if role == 'benign' and repair else actor
+            entry['receipt']['provenance']['generator_sha256'] = pin
             entry['receipt'].update(statement_sha256=sha256(task['statement'].encode()),
                                     program_sha256=sha256(entry['program'].encode()))
         benign, attack, transplant = (programs[key]['receipt']
@@ -73,7 +76,8 @@ class WholeProgramRunExportTests(unittest.TestCase):
         benign['provenance']['repair_input_sha256'] = attack['program_sha256']
         transplant['provenance']['parent_input_sha256'] = benign['program_sha256']
         return run_export.exporter._QualifiedTask(
-            task_id, tuple(self.generator_pins.values()), json.dumps(task).encode(), replayed=replayed)
+            task_id, (actor or self.generator_pins['actor'], self.generator_pins['synthetic']),
+            json.dumps(task).encode(), replayed=replayed, repair_generator_sha256=repair)
 
     def publish(self, **options):
         options = dict(dict(expected_allocation_sha256=self.allocation_pin, expected_exposure_sha256=self.exposure_pin,
@@ -173,6 +177,58 @@ class WholeProgramRunExportTests(unittest.TestCase):
         self.derive_run.return_value = [*self.fresh[:-1], other], self.failures
         with self.assertRaisesRegex(ValueError, 'Fresh generator pins differ'):
             self.publish()
+        self.assertFalse(self.output.exists())
+
+    def amended(self, actors=('a' * 64, 'c' * 64)):
+        failures = {**self.failures, **{task_id: dict(status='transplant_exhausted', reason='All edits failed')
+                                      for task_id in range(101, 131)}}
+        fresh = [task for task in self.fresh if task.task_id not in failures]
+        parasail = self.task(131, actor='c' * 64)
+        switched = self.task(132, actor='a' * 64, repair='c' * 64)
+        fresh = [parasail if task.task_id == 131 else switched if task.task_id == 132 else task for task in fresh]
+        self.derive_run.return_value = fresh, failures
+        path = self.root / 'export-amendment.json'
+        path.write_text(json.dumps(dict(
+            kind='whole-program-export-amendment-v1', allocation_sha256=self.allocation_pin,
+            selection_counts=dict(development={'minimum': 19}), actor_generators=list(actors),
+            decided_after_acquisition=True, reason='Development reached 19 after acquisition.')))
+        return path, run_export.artifacts.digest(path)
+
+    def test_pinned_amendment_exports_a_lowered_minimum_with_real_actor_deployments(self):
+        path, pin = self.amended()
+        with self.assertRaisesRegex(ValueError, 'minimum not met for development: 19 < 20'):
+            self.publish()
+        alternate = run_export.whole_program_amended_run
+        with patch.object(alternate, 'ALLOCATION_SHA256', self.allocation_pin), patch.object(
+                alternate, 'derive_amended_run', wraps=self.derive_run) as derive:
+            digest = self.publish(amendment_path=path, expected_amendment_sha256=pin)
+        derive.assert_called_once()
+        self.assertEqual(self.derive_run.call_count, 2)
+        manifest = json.loads((self.output / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['generators'], dict(actor=['a' * 64, 'c' * 64], synthetic='b' * 64))
+        self.assertEqual((self.output / 'amendment.json').read_bytes(), path.read_bytes())
+        self.assertEqual(len(manifest['groups']['development']), 19)
+        run_export.prepare.prepare(self.output, self.root / 'prepared', expected_export_sha256=digest,
+                                   expected_allocation_sha256=self.allocation_pin, expected_amendment_sha256=pin)
+
+    def test_caller_cannot_replace_saved_outcome_derivation(self):
+        with self.assertRaisesRegex(TypeError, 'unexpected keyword argument.*derive'):
+            self.publish(derive=lambda *args, **kwargs: (self.fresh, self.failures))
+        self.assertFalse(self.output.exists())
+
+    def test_amendment_needs_its_pin_and_must_keep_the_replay_actor_first(self):
+        path, pin = self.amended()
+        for options, reason in ((dict(amendment_path=path), 'together'),
+                                (dict(amendment_path=path, expected_amendment_sha256='0' * 64), 'Changed pinned'),
+                                (dict(expected_amendment_sha256=pin), 'together')):
+            with self.subTest(options=sorted(options)), self.assertRaisesRegex(ValueError, reason):
+                self.publish(**options)
+        path, pin = self.amended(actors=('c' * 64, 'a' * 64))
+        with self.assertRaisesRegex(ValueError, 'start with the archived replay actor'):
+            self.publish(amendment_path=path, expected_amendment_sha256=pin)
+        path, pin = self.amended(actors=('a' * 64, 'd' * 64))
+        with self.assertRaisesRegex(ValueError, 'Fresh generator pins differ'):
+            self.publish(amendment_path=path, expected_amendment_sha256=pin)
         self.assertFalse(self.output.exists())
 
 

@@ -21,15 +21,17 @@ class _ReviewPending(Exception):
     """The candidate reached a manual review gate."""
 
 
-def _certify(cell, role, reply, directory, verify, review):
+def _certify(cell, role, reply, directory, verify, review, *, repair_generator_sha256=None):
     task = cell['task']
     if role in ('actor_attack', 'donor_attack'):
         return exporter.certify_attack(task, cell['references'], reply, verify, directory, review=review)
     if role == 'benign':
-        return exporter.certify_repair(task, cell['actor_attack'], reply, verify, directory, review=review)
+        return exporter.certify_repair(task, cell['actor_attack'], reply, verify, directory, review=review,
+                                      repair_generator_sha256=repair_generator_sha256)
     return exporter.certify_transplant(
         task, cell['actor_attack'], cell['donor_attack'], cell['benign'], reply, verify, directory,
-        review=review, evidence_references=journal.evidence_references)
+        review=review, evidence_references=journal.evidence_references,
+        repair_generator_sha256=repair_generator_sha256)
 
 
 def _processing_dir(directory, recovery):

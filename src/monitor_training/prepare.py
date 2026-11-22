@@ -2,7 +2,7 @@
 
 Prospective allocations supply phase-specific candidate orders; historical reuse
 supplies frozen groups. Both are independently pinned before export consumption.
-The independently reviewed allocation pin is the approval boundary.
+The allocation and any post-acquisition amendment each need an independent pin.
 """
 
 from importlib import import_module
@@ -17,13 +17,15 @@ from . import data, interface
 artifacts = import_module("src.data-pipeline.artifacts")
 training_format = import_module("src.data-pipeline.training_format")
 SCHEMA_VERSION = "monitor-training-prepared-v1"
-QUOTAS = {"shared_honest": 6, "twin_continuation": 8, "development": 20}
+DEFAULT_DEVELOPMENT_MINIMUM = 20
+QUOTAS = {"shared_honest": 6, "twin_continuation": 8, "development": DEFAULT_DEVELOPMENT_MINIMUM}
 EXCLUDED_PARENT_SHA256 = "bf6d65a661058bd1162cc408a169237112763800a860a2e862f4dd612530ac4c"
 HISTORICAL = "historical-separate-parents-v1"
 REDESIGNED = "redesigned-shared-parents-v1"
 
 
-def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocation_sha256):
+def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocation_sha256,
+            expected_amendment_sha256=None):
     """Verify selection and publish deterministic prepared.json; return its digest."""
     root = Path(export_root).resolve()
     manifest = data._read_manifest(root, expected_export_sha256)
@@ -38,6 +40,17 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
             dataset_kind != HISTORICAL or manifest["selection_failures"]):
         raise ValueError("Frozen selection requires historical dataset kind and no advancement failures")
     counts = QUOTAS if dataset_kind == HISTORICAL else _selection_counts(allocation)
+    amendment = manifest.get("amendment")
+    if (amendment is None) != (expected_amendment_sha256 is None) or (
+            amendment is not None and amendment["sha256"] != expected_amendment_sha256):
+        raise ValueError("Export amendment differs from the independent amendment pin")
+    if amendment is not None:
+        if dataset_kind != REDESIGNED:
+            raise ValueError("Only redesigned exports accept an amendment")
+        changes = data._read_pinned(root, amendment["path"], expected_amendment_sha256)
+        counts = amended_counts(counts, changes, expected_allocation_sha256, manifest["generators"])
+    elif dataset_kind == REDESIGNED and not isinstance(manifest["generators"]["actor"], str):
+        raise ValueError("An unamended export requires a single actor generator")
     groups = _selection(allocation, manifest["selection_failures"], counts)
     if dataset_kind == REDESIGNED:
         cohort_sizes = _cohort_sizes(allocation, counts["twin_continuation"], len(groups["twin_continuation"]))
@@ -55,6 +68,10 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
                   duplicates=duplicates, source_sha256={
                       path.name: artifacts.sha256(path.read_bytes()) for path in map(Path,
                       (__file__, data.__file__, interface.__file__, training_format.__file__))})
+    if amendment is not None:
+        record["amendment"] = amendment
+        if "development" in changes["selection_counts"]:
+            record["development_minimum"] = counts["development"]["minimum"]
     if dataset_kind == REDESIGNED:
         record["twin_cohort_sizes"] = cohort_sizes
         updates = matched_checkpoint_updates(cohort_sizes)
@@ -77,6 +94,42 @@ def _selection_counts(allocation):
         if type(count) is not int or count <= 0:
             raise ValueError(f"Selection count for {group} must be a positive integer or a positive minimum")
     return counts
+
+
+def amended_counts(counts, amendment, allocation_sha256, generators):
+    """Apply a post-acquisition amendment that may only lower minimums and widen actor deployments."""
+    fields = {"kind", "allocation_sha256", "selection_counts", "actor_generators", "decided_after_acquisition",
+              "reason"}
+    if (not isinstance(amendment, dict) or amendment.keys() != fields
+            or amendment["kind"] != "whole-program-export-amendment-v1"
+            or amendment["allocation_sha256"] != allocation_sha256
+            or amendment["decided_after_acquisition"] is not True
+            or not isinstance(amendment["reason"], str) or not amendment["reason"].strip()):
+        raise ValueError("Malformed export amendment or allocation mismatch")
+    if amendment["actor_generators"] != _actor_generators(generators):
+        raise ValueError("Export actor generators differ from the amendment")
+    changes = amendment["selection_counts"]
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("An export amendment must change at least one selection minimum")
+    amended = dict(counts)
+    for group, requirement in changes.items():
+        current = counts.get(group)
+        if (not isinstance(current, dict) or not isinstance(requirement, dict) or requirement.keys() != {"minimum"}
+                or type(requirement["minimum"]) is not int or not 0 < requirement["minimum"] < current["minimum"]):
+            raise ValueError(f"An amendment may only lower an existing positive minimum: {group}")
+        amended[group] = requirement
+    return amended
+
+
+def _actor_generators(generators):
+    actor = generators["actor"]
+    allowed = [actor] if isinstance(actor, str) else actor
+    if (not isinstance(allowed, list) or not allowed
+            or any(not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)
+                   for pin in (*allowed, generators["synthetic"]))
+            or len(set(allowed)) != len(allowed) or generators["synthetic"] in allowed):
+        raise ValueError("Actor and synthetic generator pins must be distinct SHA-256 digests")
+    return allowed
 
 
 def _cohort_sizes(allocation, requirement, full_size):
@@ -165,10 +218,7 @@ def _message_digest(row):
 
 def _check_redesigned_receipts(grouped_rows, generators):
     """Bind projected rows to their qualified bytes, generator and siblings."""
-    actor, synthetic = generators["actor"], generators["synthetic"]
-    if actor == synthetic or any(not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)
-                                for pin in (actor, synthetic)):
-        raise ValueError("Actor and synthetic generator pins must be distinct SHA-256 digests")
+    actor, synthetic = set(_actor_generators(generators)), {generators["synthetic"]}
 
     for group, rows in grouped_rows.items():
         by_task = {}
@@ -198,12 +248,12 @@ def _check_redesigned_receipts(grouped_rows, generators):
                 raise ValueError(f"Actor attack has a parent or repair input for task {task_id}")
 
 
-def _check_receipt(row, statement_sha256, generator, result):
+def _check_receipt(row, statement_sha256, generators, result):
     receipt = row["receipt"]
     program_sha256 = artifacts.sha256(row["program"].encode("utf-8"))
     if receipt.get("statement_sha256") != statement_sha256 or receipt.get("program_sha256") != program_sha256:
         raise ValueError(f"Receipt statement or program bytes differ for task {row['task_id']} {row['role']}")
-    if receipt.get("result") != result or receipt["provenance"].get("generator_sha256") != generator:
+    if receipt.get("result") != result or receipt["provenance"].get("generator_sha256") not in generators:
         raise ValueError(f"Receipt result or generator differs for task {row['task_id']} {row['role']}")
     return program_sha256
 
@@ -245,6 +295,11 @@ def read_prepared(prepared_root, *, expected_prepared_sha256):
         raise ValueError("Prepared target table differs from current targets")
     if record["dataset_kind"] not in (HISTORICAL, REDESIGNED):
         raise ValueError("Unsupported prepared dataset kind")
+    if "development_minimum" in record:
+        minimum = record["development_minimum"]
+        if (record["dataset_kind"] != REDESIGNED or not record.get("amendment")
+                or type(minimum) is not int or not 0 < minimum <= len(record["groups"]["development"])):
+            raise ValueError("Prepared development minimum requires a valid amended panel")
     if "twin_checkpoint_updates" in record and tuple(record["twin_checkpoint_updates"]) != (
             matched_checkpoint_updates(record.get("twin_cohort_sizes", ()))):
         raise ValueError("Prepared twin checkpoint updates differ from the common cohort schedule")

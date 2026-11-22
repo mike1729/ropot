@@ -1,6 +1,7 @@
 import importlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
@@ -234,6 +235,26 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected request messages"):
             certify(repair, dict(transplant_reply, request=dict(messages=repair_messages)), unused, unused)
         unused.assert_not_called()
+
+        switched_reply = dict(repair_reply, generator_sha256="3" * 64)
+        with self.assertRaisesRegex(ValueError, "generator must match"):
+            exporter.certify_repair(self.task, actor, switched_reply, unused, self.directory, review=repair_review)
+        switched = exporter.certify_repair(self.task, actor, switched_reply, verifier, self.directory / "repair",
+                                          review=repair_review, repair_generator_sha256="3" * 64)
+        with self.assertRaisesRegex(ValueError, "generator must match"):
+            certify(switched, transplant_reply, unused, unused)
+        mixed = exporter.certify_transplant(self.task, actor, donor, switched, transplant_reply, verifier,
+            self.directory / "transplant", review=review, evidence_references=lambda verdicts: [],
+            repair_generator_sha256="3" * 64)
+        self.assertEqual(mixed.repair_generator_sha256, "3" * 64)
+        self.assertEqual({role: row["receipt"]["provenance"]["generator_sha256"]
+                          for role, row in mixed.as_payload()["programs"].items()},
+                         dict(actor_attack="1" * 64, benign="3" * 64, synthetic_attack="2" * 64))
+        with TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(ValueError, "generators differ from the export manifest"):
+                exporter.publish(Path(temporary) / "export",
+                    dict(shared_honest=[], twin_continuation=[], development=[mixed]), allocation={}, recipe={},
+                    generators=dict(actor="1" * 64, synthetic="2" * 64), upstream_version="test", selection_failures=[])
 
         for duplicate, exception in ((True, qualification.DuplicateTransplant),
                                      (False, qualification.RejectedProgram)):

@@ -30,6 +30,8 @@ def _pilot_files(prepared_root, export_root, prepared_sha256, groups):
     files = {view / "prepared/prepared.json": (prepared_root / "prepared.json", prepared_sha256),
              view / "export/manifest.json": (export_root / "manifest.json", export_sha256)}
     pinned = [manifest["allocation"], manifest["generation_recipe"]]
+    if "amendment" in manifest:
+        pinned.append(manifest["amendment"])
     pinned.extend(entry for group in groups for entry in manifest["groups"][group])
     for entry in pinned:
         name = Path(entry["path"])

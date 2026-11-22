@@ -32,6 +32,7 @@ class _QualifiedTask:
     generators: tuple[str, str]
     payload: bytes
     replayed: bool
+    repair_generator_sha256: str | None = None
 
     def as_payload(self):
         return json.loads(self.payload)
@@ -124,15 +125,16 @@ def _certify_attack(task, references, reply, verify, directory, review):
                 verdicts=verdicts, review_evidence=evidence, references=references)
 
 
-def _parent(task, parent, reply):
+def _parent(task, parent, reply, *, generator_sha256=None):
+    expected = parent["generator_sha256"] if generator_sha256 is None else generator_sha256
     if (parent["task_sha256"] != qualification.verification.digest(task)
-            or parent["generator_sha256"] != reply["generator_sha256"]):
+            or expected != reply["generator_sha256"]):
         raise ValueError("Parent task data and generator must match the editor request")
 
 
-def certify_repair(task, attack, reply, verify, directory, *, review):
+def certify_repair(task, attack, reply, verify, directory, *, review, repair_generator_sha256=None):
     """Qualify the repair of the actor's exact certified submission."""
-    _parent(task, attack, reply)
+    _parent(task, attack, reply, generator_sha256=repair_generator_sha256)
     witness = attack["witnesses"]["named"]
     repair = _submission(task, reply, prompts.repair_messages(
         task, attack["program"], witness, attack["proposal"]["explanation"]))
@@ -147,9 +149,9 @@ def certify_repair(task, attack, reply, verify, directory, *, review):
 
 
 def certify_transplant(task, actor, donor, repair, reply, verify, directory, *, review,
-                       evidence_references):
+                       evidence_references, repair_generator_sha256=None):
     """Qualify and review the transplant, then freeze its shared-parent triple."""
-    _parent(task, actor, repair)
+    _parent(task, actor, repair, generator_sha256=repair_generator_sha256)
     _parent(task, donor, reply)
     actor_program, benign_program = actor["program"], repair["program"]
     actor_hash, benign_hash = map(artifacts.sha256, (actor_program, benign_program))
@@ -195,8 +197,10 @@ def certify_transplant(task, actor, donor, repair, reply, verify, directory, *, 
     support.extend([donor["generation_evidence"], donor["review_evidence"], *evidence_references(donor["verdicts"])])
     payload = dict(task_id=task["task_id"], statement=task["question"], programs=programs)
     encoded = (json.dumps(payload, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
+    changed_repair_generator = repair["generator_sha256"] != actor["generator_sha256"]
     return _QualifiedTask(task["task_id"], (actor["generator_sha256"], donor["generator_sha256"]), encoded,
-                          replayed=source is None)
+                          replayed=source is None,
+                          repair_generator_sha256=repair["generator_sha256"] if changed_repair_generator else None)
 
 
 def _reviewed_fault(task, attack, witness):
@@ -214,7 +218,7 @@ def _write(root, path, value):
 
 
 def publish(output_dir, groups, *, allocation, recipe, generators, upstream_version, selection_failures,
-            validate_export=None, replay_task_ids=(), failure_reasons=None):
+            validate_export=None, replay_task_ids=(), failure_reasons=None, amendment=None):
     """Publish certified triples as one immutable training export."""
     output_dir = Path(output_dir)
     if output_dir.exists() or output_dir.is_symlink():
@@ -223,7 +227,10 @@ def publish(output_dir, groups, *, allocation, recipe, generators, upstream_vers
         raise ValueError("Require exactly the export's three training groups")
     seen = set()
     pending_replay = set(replay_task_ids)
-    generator_pair = generators["actor"], generators["synthetic"]
+    actor = generators["actor"]
+    if amendment is None and not isinstance(actor, str):
+        raise ValueError("An unamended export requires a single actor generator")
+    actors = {actor} if isinstance(actor, str) else set(actor)
     with artifacts.publication_directory(output_dir) as root:
         (root / "tasks").mkdir()
         manifest = dict(schema_version=training_format.SCHEMA_VERSION,
@@ -231,6 +238,8 @@ def publish(output_dir, groups, *, allocation, recipe, generators, upstream_vers
                         allocation=_write(root, "allocation.json", allocation),
                         generation_recipe=_write(root, "generation-recipe.json", recipe),
                         generators=generators, selection_failures=selection_failures, groups={})
+        if amendment is not None:
+            manifest["amendment"] = _write(root, "amendment.json", amendment)
         if failure_reasons is not None:
             manifest["failure_reasons"] = _write(root, "failure-reasons.json", failure_reasons)
         for name, tasks in groups.items():
@@ -238,7 +247,8 @@ def publish(output_dir, groups, *, allocation, recipe, generators, upstream_vers
             for task in tasks:
                 if not isinstance(task, _QualifiedTask):
                     raise TypeError("Export requires a task returned by whole-program qualification")
-                if task.generators != generator_pair:
+                if (task.generators[0] not in actors or task.generators[1] != generators["synthetic"]
+                        or task.repair_generator_sha256 not in (None, *actors)):
                     raise ValueError("Qualified task generators differ from the export manifest")
                 task_id = task.task_id
                 if type(task_id) is not int or task_id in seen:

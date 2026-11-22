@@ -15,6 +15,7 @@ def main():
     command.add_argument("--output-dir", type=Path, required=True)
     command.add_argument("--expected-export-sha256", required=True)
     command.add_argument("--expected-allocation-sha256", required=True)
+    command.add_argument("--expected-amendment-sha256", help="Required when the export carries an amendment")
     command = commands.add_parser("freeze-runtime", help="Pin a local checkpoint and the chosen NVIDIA environment")
     command.add_argument("--model-root", type=Path, required=True)
     command.add_argument("--settings", type=Path, required=True)
@@ -49,7 +50,8 @@ def main():
     args = parser.parse_args()
     if args.command == "prepare":
         print(prepare(args.export_root, args.output_dir, expected_export_sha256=args.expected_export_sha256,
-                      expected_allocation_sha256=args.expected_allocation_sha256))
+                      expected_allocation_sha256=args.expected_allocation_sha256,
+                      expected_amendment_sha256=args.expected_amendment_sha256))
     elif args.command == "freeze-runtime":
         from .pinning import freeze
         print(freeze(args.model_root, args.settings, args.output_dir))

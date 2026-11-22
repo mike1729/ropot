@@ -83,6 +83,26 @@ class PackageGpuPilotTests(unittest.TestCase):
                                       expected_prepared_sha256="0" * 64)
         self.assertFalse(bundle.exists())
 
+    def test_full_amended_export_can_be_prepared_again_after_transfer(self):
+        fixture = fixtures.MonitorTrainingPrepareTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.amended_development_fixture()
+        pin = fixture.prepare_amended("prepared")
+        export = fixture.root / "prepared-export"
+        manifest = json.loads((export / "manifest.json").read_bytes())
+        bundle = self.root / "bundle"
+        package_gpu_pilot.package(bundle, export_root=export, prepared_root=fixture.root / "prepared",
+                                  expected_prepared_sha256=pin)
+        project = self.root / "project"
+        setup_runpod.restore(bundle / "pilot.tar.gz", project, self.root / "data")
+        restored = project / package_gpu_pilot.DATA / pin / "export"
+        self.assertEqual((restored / "amendment.json").read_bytes(), (export / "amendment.json").read_bytes())
+        self.assertEqual(prepare.prepare(restored, self.root / "reprepared",
+                                         expected_export_sha256=prepare.artifacts.digest(export / "manifest.json"),
+                                         expected_allocation_sha256=manifest["allocation"]["sha256"],
+                                         expected_amendment_sha256=manifest["amendment"]["sha256"]), pin)
+
     def test_smoke_bundle_then_full_view_restore_together(self):
         fixture = fixtures.MonitorTrainingPrepareTests()
         fixture.setUp()

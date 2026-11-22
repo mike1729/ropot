@@ -1,0 +1,15 @@
+{
+  "checkpoint": {
+    "repo_id": "google/gemma-4-31B-it",
+    "revision": "842da3794eaa0b77d5f08bae87a17459d91ff475"
+  },
+  "max_total_tokens": 1280,
+  "max_new_tokens": 8,
+  "terminator_id": 106,
+  "budgets": {
+    "max_margin_tokens": 983040,
+    "max_wall_seconds": 3600,
+    "max_cost_usd": 5,
+    "gpu_hourly_usd": 0.59
+  }
+}

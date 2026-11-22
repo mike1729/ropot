@@ -171,8 +171,9 @@ module/adapter dtypes for the tested checkpoint before qualification.
 Main run: the 31B Gemma monitor needs about 4 GB more for its 8-bit weights alone.
 The historical pilot's 2,048-token Qwen training case left only 3.17 GiB minimum
 headroom on the 48 GB A40 ([runtime results](runpod-a40-pilot-results.md#runtime-and-cost)).
-The 48 GB 8-bit candidate is therefore unlikely to fit. Measure it first, and
-prepare an 80 GB GPU or 4-bit QLoRA as the alternative.
+All rows in both pinned twin cohorts fit the new 1,280-token ceiling on CPU.
+Qualify the 1,280-token runtime on GPU before base scoring.
+[CPU view preflight](monitor-training-t2.md#preflight-the-selected-view-on-cpu).
 
 Candidate LoRA settings: rank 16, alpha 32, standard scaling (alpha/r), dropout 0,
 AdamW at 1e-4 with weight decay 0, microbatch 1, accumulation 4, seed 17. Audit an

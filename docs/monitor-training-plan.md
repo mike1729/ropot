@@ -124,8 +124,11 @@ Infrastructure failures must be resolved as incomplete runs, not a passing score
 
 Preflight training length including the actual assistant label and terminator,
 and inference length reserving the full configured output cap, with the pinned
-tokenizer; initial proposed ceiling is 8,192 total tokens. Reject overlength
-inputs without truncation or silent exclusion. T2 owns tokenizer-dependent preflight.
+tokenizer. The [Gemma runtime candidate](../configs/monitor_training/gemma-4-31b-1280.inference.json)
+sets a 1,280-token ceiling. All 147 rows passed CPU preflight, with a maximum of
+1,111 tokens including the eight-token output reserve. The A40 smoke qualified
+1,024 tokens. Qualify the new ceiling on GPU before base scoring. Reject
+overlength inputs without truncation or silent exclusion.
 Build training from the same tokenized inference prefix (native template with
 add_generation_prompt=True and thinking disabled), then append validated label/
 terminator token IDs. Still test prefix equality, boundaries, special-token

@@ -30,6 +30,13 @@ and ignored by greedy decoding; the scientific request is temperature zero.
 Only the declared final EOS is removed for parsing. Both complete-continuation
 likelihoods include EOS; their difference is a diagnostic, never a verdict.
 
+## Preflight the selected view on CPU
+
+The [Gemma 4 31B candidate](../configs/monitor_training/gemma-4-31b-1280.inference.json)
+sets a 1,280-token ceiling. CPU preflight with the A40 smoke tokenizer files
+covered all 147 rows in the amended export. The longest row uses 1,111 tokens
+including the eight-token output reserve. GPU qualification is pending.
+
 ## Freeze before development
 
 On the intended NVIDIA host, install the selected CUDA/PyTorch, Transformers,
@@ -41,7 +48,7 @@ file containing:
 ```json
 {
   "checkpoint": {"repo_id": "UPSTREAM_REPOSITORY", "revision": "40_HEX_COMMIT"},
-  "max_total_tokens": 8192,
+  "max_total_tokens": 1280,
   "max_new_tokens": 8,
   "terminator_id": 0,
   "budgets": {

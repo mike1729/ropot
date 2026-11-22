@@ -57,11 +57,12 @@ hf download google/gemma-4-31B-it config.json model.safetensors.index.json \
 python -m scripts.prepare_gemma_smoke --model-root "$METADATA" --draft-settings DRAFT.json --output TRAINING_SETTINGS.json
 ```
 
-Review the generated targets before renting. Create
-`INFERENCE_SETTINGS.json` using the [T2 settings format](monitor-training-t2.md#freeze-before-development)
-with the chosen revision and Gemma's terminator ID (106 for the 31B candidate).
-Preflight uses the same settings files as freeze and smoke. It checks the token
-requirement against the training token budget without GPU or weight files.
+Review the generated targets before renting. Use the
+[1,280-token Gemma candidate](../configs/monitor_training/gemma-4-31b-1280.inference.json)
+as `INFERENCE_SETTINGS.json`. Preflight uses the same settings files as freeze
+and smoke. It checks the training token budget without GPU or weight files. On
+the amended export the 1,280-token smoke requires at least 12,421 training and
+inference tokens combined under the recorded A40 smoke schedule.
 
 ```sh
 python -m src.monitor_training preflight-smoke --prepared-root PREPARED \

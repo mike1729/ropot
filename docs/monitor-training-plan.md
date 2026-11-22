@@ -146,10 +146,11 @@ the terminator. The higher likelihood determines the untrained base verdict by
 training onward, use generated verdicts and retain the likelihood margin as a diagnostic.
 
 Score every row in the prepared development panel once with the unchanged
-numerical base. Qualification and training require at least 20 matched
-development tasks. The `score` command reads the pinned dataset kind and defaults
-to forced choice for redesigned exports and generated verdicts for historical
-exports. `--verdict-mode` records an explicit override. An exact likelihood tie
+numerical base. Qualification and training use the pinned development minimum,
+which is 19 for the amended 8d4db75a export and defaults to 20. The `score` command
+reads the pinned dataset kind and defaults to forced choice for redesigned exports
+and generated verdicts for historical exports. `--verdict-mode` records an explicit
+override. An exact likelihood tie
 contributes neither forced-choice label. Report forced-choice counts and
 generated invalids in every cell. Historical same-program
 comparisons require identical statement/program bytes. Label regenerated-task

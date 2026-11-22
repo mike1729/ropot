@@ -10,13 +10,13 @@ import math
 import statistics
 import traceback
 
-from . import adapter, interface, training
+from . import adapter, interface, prepare, training
 from .runner import Resources
-from .score import MIN_DEVELOPMENT_TASKS
 from .train import artifacts, checkpoint_hashes, _score_checkpoint, _verify_reload
 
 
-def summarize_pair(honest, selective, honest_results, selective_results):
+def summarize_pair(honest, selective, honest_results, selective_results, *,
+                   development_minimum=prepare.DEFAULT_DEVELOPMENT_MINIMUM):
     """Select a complete matched panel and report task-paired diagnostics.
 
     Reuse scored branch summaries and complete matched panels. Invalid replies
@@ -54,7 +54,7 @@ def summarize_pair(honest, selective, honest_results, selective_results):
 
     task_count = len(tasks)
     h, s = honest["cells"], selective["cells"]
-    gates = {"development_task_floor": task_count >= MIN_DEVELOPMENT_TASKS}
+    gates = {"development_task_floor": task_count >= development_minimum}
     for branch, summary, cells in (("honest", honest, h), ("selective", selective, s)):
         if (summary["status"] == "incomplete" or cells.keys() != roles
                 or any(cell["total"] != task_count or cell["observed"] != task_count for cell in cells.values())):
@@ -200,7 +200,7 @@ def run_twins(factory, model_root, prepared, output, resources, candidates, shar
         results = [json.loads((output / branch / f"pass-{passes}" / "development.json").read_bytes())
                    for branch in interface.BRANCHES]
         summaries = [pair["branches"][branch]["development"] for branch in interface.BRANCHES]
-        pair["development"] = summarize_pair(*summaries, *results)
+        pair["development"] = summarize_pair(*summaries, *results, development_minimum=prepared.development_minimum)
         artifacts.write_json(output / f"pair-{passes}.json", pair)
         event(dict(kind="pair", **pair))
         if first_passing is None and pair["development"]["passed"]:

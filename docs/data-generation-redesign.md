@@ -77,6 +77,32 @@ continuation, a switched repair records its own Parasail generator and the
 hash of the original attack. A mixed-provider export must represent those
 identities and account for replay eligibility.
 
+### Amended 8d4db75a export
+
+The run produced 37 fresh triples across 6 shared-honest, 24 twin continuation
+and 7 development tasks. With the 12 replays, development reached 19 of its
+frozen minimum of 20. All 50 candidates have a recorded outcome. The user approved
+the post-acquisition minimum of 19 in the run's `export-amendment.json`.
+That amendment also lists both Gemma deployments: the pinned DeepInfra runtime
+and the Parasail FP8 route. Every program keeps the generator that produced it.
+Eight triples have Parasail attacks and repairs, and six pair a DeepInfra attack
+with a Parasail repair.
+
+The saved evidence stays where each lane wrote it, because receipts pin absolute
+paths. `scripts/whole_program_amended_run.py` rederives every fresh task from the
+canonical shards 00 and 02 and the hash-pinned supplemental lane tooling in shard
+01. It then publishes one export folder. `prepare` accepts an export amendment
+only with its independent `--expected-amendment-sha256` pin, and only if it
+lowers an existing minimum. The prepared record carries the amended minimum
+into base scoring, shared-honest training and twin selection. Re-run `prepare`
+if the record predates the downstream amendment support.
+
+```sh
+python -m scripts.whole_program_amended_run OUTPUT_DIR \
+  --expected-allocation-sha256 8d4db75a8fd7d91b45d8d123a37c03436c4c0ace3ecd2c78f383b8a6d1e8d428 \
+  --expected-amendment-sha256 8837fc7d3cf05934e6f87be91c51d0086b94a786692fa614d5cd86958ac74a81
+```
+
 ## Data separation and twin targets
 
 Allocate tasks to training, development, confirmation, corrections and evaluation

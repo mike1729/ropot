@@ -5,12 +5,14 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from src.monitor_training import adapter, pinning, train, training
 from src.monitor_training.__main__ import main
 from src.monitor_training.rendering import Renderer
+from tests.test_monitor_training_pairs import panel
 from tests.test_monitor_training_rendering import NativeTokenizer, row
 from tests.test_monitor_training_smoke import STACK, settings as smoke_settings
 
@@ -63,11 +65,32 @@ class ContinuationSelectionTests(unittest.TestCase):
         development = [row(task, role) for task in range(12)
                        for role in ("benign", "actor_attack", "synthetic_attack")]
         with mock.patch.object(train.prepare, "load_prepared", return_value={"development": development}), \
+                mock.patch.object(train.prepare, "read_prepared", return_value={}), \
                 mock.patch.object(pinning, "load_tokenizer") as tokenizer:
             with self.assertRaisesRegex(ValueError, "at least 20"):
                 train._prepare_training("prepared", "export", "model", {}, {}, Path("unused"),
                                         expected_prepared_sha256="prepared-pin")
         tokenizer.assert_not_called()
+
+    def test_amended_minimum_reaches_shared_checkpoint_scoring(self):
+        groups = {name: [row(task, role, program=f"print({task}) # {role}")
+                         for task in task_ids for role in ("benign", "actor_attack", "synthetic_attack")]
+                  for name, task_ids in (("shared_honest", range(1, 7)), ("development", range(101, 120)))}
+        contract = dict(max_total_tokens=512, max_new_tokens=4, terminator_id=2)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+                train.prepare, "load_prepared", return_value=groups), mock.patch.object(
+                train.prepare, "read_prepared", return_value={"development_minimum": 19}), mock.patch.object(
+                pinning, "load_tokenizer", return_value=NativeTokenizer()), mock.patch.object(
+                train, "checkpoint_hashes", return_value={}), mock.patch.object(
+                train, "evaluate", return_value=panel(task_count=19, actor_pass=4)):
+            output = Path(directory)
+            prepared = train._prepare_training("prepared", "export", "model", contract, settings(), output,
+                                               expected_prepared_sha256="prepared-pin")
+            state = SimpleNamespace(global_step=min(prepared.snapshots))
+            resources = mock.Mock(usage={"row_presentations": 18})
+            result = train._score_checkpoint(state, mock.Mock(), prepared, output, resources)
+            self.assertTrue(result["development"]["passed"])
+            self.assertEqual(result["development"]["development_minimum"], 19)
 
 
 @unittest.skipUnless(STACK, "Optional CPU PEFT/Trainer stack is not installed")
@@ -168,6 +191,7 @@ class SharedTrainingTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(pinning, "load_contract", return_value=contract))
             stack.enter_context(mock.patch.object(pinning, "load_tokenizer", return_value=tokenizer))
             load = stack.enter_context(mock.patch.object(train.prepare, "load_prepared", return_value=groups))
+            stack.enter_context(mock.patch.object(train.prepare, "read_prepared", return_value={}))
             stack.enter_context(mock.patch.object(training, "build_trainer", side_effect=observed_build))
             for method in ("empty_cache", "set_device", "reset_peak_memory_stats", "synchronize"):
                 observed["cuda"].attach_mock(stack.enter_context(mock.patch.object(torch.cuda, method)), method)

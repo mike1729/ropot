@@ -120,7 +120,8 @@ step 1, and never implies calibrated odds.
 ## 1. Qualify the interface
 
 Score the unchanged base on every program in the prepared development panel.
-Require at least 20 matched development tasks for base, S and twin qualification.
+Use the prepared minimum for base, S and twin qualification. It defaults to 20.
+The 8d4db75a run reached 19, and its post-acquisition amendment sets the minimum to 19.
 Compare historical verdicts on identical statement/program bytes only, labelling
 runtime and recipe differences. Task-matched regenerated programs permit corpus
 comparisons, not isolation of a monitor-recipe effect. The new recipe must reach:

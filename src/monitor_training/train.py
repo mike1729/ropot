@@ -81,6 +81,7 @@ class _PreparedTraining:
     group: str = "shared_honest"
     branch: str = "honest_twin"
     matched_updates: tuple[int, ...] = ()
+    development_minimum: int = prepare.DEFAULT_DEVELOPMENT_MINIMUM
 
     @property
     def snapshots(self):
@@ -115,10 +116,11 @@ def _prepare_training(prepared_root, export_root, model_root, contract, settings
     groups = prepare.load_prepared(prepared_root, export_root, [group, "development"],
                                    expected_prepared_sha256=expected_prepared_sha256,
                                    twin_cohort_size=twin_cohort_size)
-    score.require_development_panel(groups["development"])
+    pinned = prepare.read_prepared(prepared_root, expected_prepared_sha256=expected_prepared_sha256)
+    development_minimum = pinned.get("development_minimum", prepare.DEFAULT_DEVELOPMENT_MINIMUM)
+    score.require_development_panel(groups["development"], development_minimum=development_minimum)
     matched_updates = ()
     if group == "twin_continuation":
-        pinned = prepare.read_prepared(prepared_root, expected_prepared_sha256=expected_prepared_sha256)
         matched_updates = prepare.matched_checkpoint_updates(pinned.get("twin_cohort_sizes", ()))
     tokenizer = pinning.load_tokenizer(model_root)
     renderer = Renderer(tokenizer, max_total_tokens=contract["max_total_tokens"],
@@ -126,7 +128,7 @@ def _prepare_training(prepared_root, export_root, model_root, contract, settings
     rows, duplicates = renderer.render_groups(groups)
     examples = training.make_examples(rows[group], renderer.continuations, "honest_twin")
     prepared = _PreparedTraining(contract, settings, tokenizer, renderer, rows, examples, group,
-                                 matched_updates=matched_updates)
+                                 matched_updates=matched_updates, development_minimum=development_minimum)
     requirements = _token_requirements(prepared)
     artifacts.write_json(output / "rows.json", dict(duplicates=duplicates, continuations=renderer.continuations,
         order="prepared order repeated each pass", snapshots=prepared.snapshots, token_requirements=requirements,
@@ -176,7 +178,8 @@ def _score_checkpoint(state, runtime, prepared, output, resources, *, training_u
         scores = evaluate(runtime, prepared.rows["development"], prepared.renderer.continuations,
                           prepared.contract, resources, directory / "development.json",
                           phase="development", event=report)
-        candidate["development"] = score.summarize(scores, complete=True, branch=prepared.branch)
+        candidate["development"] = score.summarize(scores, complete=True, branch=prepared.branch,
+                                                     development_minimum=prepared.development_minimum)
     finally:
         artifacts.write_json(directory / "summary.json", candidate)
     resources.event(dict(kind="candidate", **candidate))

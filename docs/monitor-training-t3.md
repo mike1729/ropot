@@ -44,6 +44,13 @@ during the first backward pass. The pod was terminated after both evidence
 archives were verified locally. [2,048-token summary](../data/monitor_training/runpod-gemma-smoke-b3c7054/a40-live.D3zy82/smoke/summary.json),
 [termination receipt](../data/monitor_training/runpod-gemma-smoke-b3c7054/a40-live.D3zy82/termination.json).
 
+The smoke covered memory, reload and resume on construction material. A manual
+CPU audit of the 36 redesigned replay rows found a maximum total of 908 tokens
+per row after reserving the full eight-token output cap. Preflight the full
+selected view and qualify the untrained base by forced choice on its full
+development panel before production training. The amended 8d4db75a view has 19
+matched development tasks. [Training export handoff](data-generation-redesign.md#training-export-handoff).
+
 ## Prepare the RunPod handoff
 
 `python -m scripts.package_gpu_pilot --output-dir BUNDLE` builds a source bundle.

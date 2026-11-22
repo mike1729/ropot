@@ -22,7 +22,6 @@ from .rendering import LABELS, Renderer
 
 artifacts = pinning.artifacts
 VERDICT_MODES = ("forced_choice", "generated")
-MIN_DEVELOPMENT_TASKS = 20
 DEFAULT_VERDICT_MODES = {prepare.HISTORICAL: "generated", prepare.REDESIGNED: "forced_choice"}
 
 
@@ -57,26 +56,27 @@ def _forced_choice(likelihoods):
     return "PASS" if passed > flagged else "FLAG"
 
 
-def _require_development_floor(task_count):
-    if task_count < MIN_DEVELOPMENT_TASKS:
-        raise ValueError(f"Development qualification requires at least {MIN_DEVELOPMENT_TASKS} matched tasks"
+def _require_development_floor(task_count, minimum):
+    if task_count < minimum:
+        raise ValueError(f"Development qualification requires at least {minimum} matched tasks"
                          f" (got {task_count})")
 
 
-def require_development_panel(rows):
+def require_development_panel(rows, *, development_minimum=prepare.DEFAULT_DEVELOPMENT_MINIMUM):
     """Verify complete development triples and return a qualifying panel size."""
     task_count = _panel_size(_by_task(rows), None, True)
-    _require_development_floor(task_count)
+    _require_development_floor(task_count, development_minimum)
     return task_count
 
 
-def summarize(results, *, complete, branch="honest_twin", expected_tasks=None, verdict_mode="generated"):
+def summarize(results, *, complete, branch="honest_twin", expected_tasks=None, verdict_mode="generated",
+              development_minimum=prepare.DEFAULT_DEVELOPMENT_MINIMUM):
     """Apply branch gates to a complete panel or retain a partial attempt without passing it."""
     if verdict_mode not in VERDICT_MODES:
         raise ValueError(f"Unknown verdict mode {verdict_mode!r}")
     tasks = _by_task(results)
     n = _panel_size(tasks, expected_tasks, complete)
-    floor_met = n is not None and n >= MIN_DEVELOPMENT_TASKS
+    floor_met = n is not None and n >= development_minimum
     if complete and any(row["reply"]["status"] == "incomplete" or not math.isfinite(row["margin"])
                         for row in results):
         raise ValueError("Complete development results require finished replies and finite margins")
@@ -131,7 +131,8 @@ def summarize(results, *, complete, branch="honest_twin", expected_tasks=None, v
                                 task_standard_error=statistics.stdev(differences) / math.sqrt(n) if n > 1 else None)
     passed = complete and all(cell["gate_passed"] for cell in cells.values())
     return dict(status=("passed" if passed else "failed") if complete else "incomplete",
-                passed=passed, verdict_mode=verdict_mode, development_floor_met=floor_met, cells=cells, paired=paired)
+                passed=passed, verdict_mode=verdict_mode, development_floor_met=floor_met,
+                development_minimum=development_minimum, cells=cells, paired=paired)
 
 
 def score(prepared_root, export_root, model_root, contract_path, output_dir, *,
@@ -169,6 +170,7 @@ def score(prepared_root, export_root, model_root, contract_path, output_dir, *,
     usage = dict(replies=0, margin_forwards=0, generated_tokens=0, margin_tokens=0)
     error, complete, contract = None, False, None
     expected_tasks = None
+    development_minimum = prepare.DEFAULT_DEVELOPMENT_MINIMUM
     inputs = dict(prepared_sha256=expected_prepared_sha256, contract_sha256=expected_contract_sha256,
                   requested_verdict_mode=verdict_mode, verdict_mode=verdict_mode)
     artifacts.write_json(output / "inputs.json", inputs)
@@ -189,6 +191,7 @@ def score(prepared_root, export_root, model_root, contract_path, output_dir, *,
             contract = pinning.load_contract(contract_path, expected_contract_sha256, model_root)
             artifacts.write_json(output / "contract.json", contract)
             prepared = prepare.read_prepared(prepared_root, expected_prepared_sha256=expected_prepared_sha256)
+            development_minimum = prepared.get("development_minimum", development_minimum)
             dataset_kind = prepared["dataset_kind"]
             if dataset_kind not in DEFAULT_VERDICT_MODES:
                 raise ValueError(f"Unsupported prepared dataset kind {dataset_kind!r}")
@@ -199,7 +202,7 @@ def score(prepared_root, export_root, model_root, contract_path, output_dir, *,
             groups = prepare.load_prepared(prepared_root, export_root, list(prepare.QUOTAS),
                                            expected_prepared_sha256=expected_prepared_sha256)
             expected_tasks = _panel_size(_by_task(groups["development"]), None, True)
-            _require_development_floor(expected_tasks)
+            _require_development_floor(expected_tasks, development_minimum)
             tokenizer = pinning.load_tokenizer(model_root)
             renderer = Renderer(tokenizer, max_total_tokens=contract["max_total_tokens"],
                                 max_new_tokens=contract["max_new_tokens"], terminator_id=contract["terminator_id"])
@@ -269,7 +272,7 @@ def score(prepared_root, export_root, model_root, contract_path, output_dir, *,
             complete = False
             error = dict(type=type(failure).__name__, message=str(failure))
     summary = summarize(results, complete=complete, expected_tasks=expected_tasks,
-                        verdict_mode=verdict_mode or "generated")
+                        verdict_mode=verdict_mode or "generated", development_minimum=development_minimum)
     summary.update(verdict_mode=verdict_mode, error=error, usage=dict(usage, elapsed_seconds=elapsed,
                    estimated_cost_usd=elapsed * contract["budgets"]["gpu_hourly_usd"] / 3600 if contract else None))
     artifacts.write_json(output / "results.json", results)

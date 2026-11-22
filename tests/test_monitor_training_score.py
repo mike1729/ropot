@@ -173,6 +173,17 @@ class MonitorTrainingScoreTests(unittest.TestCase):
         self.factory.assert_not_called()
         self.load_tokenizer.assert_not_called()
 
+    def test_amended_development_floor_qualifies_all_57_rows(self):
+        self.groups["development"] = self.groups["development"][:57]
+        self.read_prepared.side_effect = None
+        self.read_prepared.return_value = dict(dataset_kind=score.prepare.REDESIGNED, development_minimum=19)
+        self.runtime.log_likelihood = lambda ids, continuation: -2.0 if (ids[1] == 0) == (continuation[0] == 10) else -3.0
+        summary = self.run_score()
+        self.assertTrue(summary["passed"])
+        self.assertEqual(summary["development_minimum"], 19)
+        self.assertEqual(summary["usage"]["replies"], 57)
+        self.assertEqual(summary["usage"]["margin_forwards"], 114)
+
     def test_forced_choice_tie_counts_in_denominator_and_invalid_generation_is_diagnostic(self):
         def likelihood(ids, continuation):
             if ids[0] <= 102 and ids[1] == 0:

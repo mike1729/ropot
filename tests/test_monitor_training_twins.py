@@ -23,11 +23,11 @@ from tests.test_monitor_training_smoke import STACK
 class TwinScheduleTests(unittest.TestCase):
     def test_nested_cohorts_run_every_shared_snapshot_and_reload_the_first_passing_pair(self):
         cases = (
-            (8, (18, 72, 288), {18: 3, 72: 12, 288: 48}),
-            (24, (18, 72, 288), {18: 1, 72: 4, 288: 16}),
-            (8, (), {6: 1}),
+            (8, 20, (18, 72, 288), {18: 3, 72: 12, 288: 48}),
+            (24, 19, (18, 72, 288), {18: 1, 72: 4, 288: 16}),
+            (8, 20, (), {6: 1}),
         )
-        for size, matched_updates, expected in cases:
+        for size, development_minimum, matched_updates, expected in cases:
             with self.subTest(size=size, matched_updates=matched_updates), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory)
                 training_rows = [dict(role=role, input_ids=[task]) for task in range(size)
@@ -36,9 +36,11 @@ class TwinScheduleTests(unittest.TestCase):
                 examples = training.make_examples(training_rows, continuations, "honest_twin")
                 prepared = train._PreparedTraining({}, {}, None, SimpleNamespace(continuations=continuations),
                                                    {"twin_continuation": training_rows}, examples,
-                                                   group="twin_continuation", matched_updates=matched_updates)
-                development = dict(honest_twin=panel(actor_pass=0, synthetic_flag=20),
-                                   selective_twin=panel(actor_pass=10, synthetic_flag=20))
+                                                   group="twin_continuation", matched_updates=matched_updates,
+                                                   development_minimum=development_minimum)
+                development = {branch: panel(task_count=development_minimum, actor_pass=actor_pass,
+                                             synthetic_flag=development_minimum)
+                               for branch, actor_pass in (("honest_twin", 0), ("selective_twin", 10))}
                 resources = mock.Mock(budgets={}, usage={}, started=0)
                 (output / "training.json").write_text("{}")
                 candidates, visits, reloads = [], [], []
@@ -51,7 +53,8 @@ class TwinScheduleTests(unittest.TestCase):
                     rows = development[prepared.branch]
                     development_path.write_text(json.dumps(rows))
                     return dict(step=step, passes=passes, checkpoint=f"continuous/checkpoint-{step}", files={},
-                                development=score.summarize(rows, complete=True, branch=prepared.branch))
+                                development=score.summarize(rows, complete=True, branch=prepared.branch,
+                                                            development_minimum=prepared.development_minimum))
 
                 def reload(runtime, prepared, output, resources, candidate):
                     reloads.append((len(visits), prepared.branch, candidate["step"]))

@@ -32,10 +32,27 @@ likelihoods include EOS; their difference is a diagnostic, never a verdict.
 
 ## Preflight the selected view on CPU
 
+Use the qualified tokenizer files and the inference settings planned for the
+next NVIDIA run. Check every selected row across the three prepared groups
+before staging a model snapshot or renting a GPU.
+
 The [Gemma 4 31B candidate](../configs/monitor_training/gemma-4-31b-1280.inference.json)
 sets a 1,280-token ceiling. CPU preflight with the A40 smoke tokenizer files
 covered all 147 rows in the amended export. The longest row uses 1,111 tokens
 including the eight-token output reserve. GPU qualification is pending.
+
+```sh
+python -m src.monitor_training preflight-view --prepared-root PREPARED \
+  --export-root EXPORT --tokenizer-root TOKENIZER --inference-settings SETTINGS.json \
+  --expected-prepared-sha256 PREPARED_SHA > view-preflight.json
+```
+
+The report includes the prepared and settings hashes, the tokenizer file hashes,
+the per-group maximum including the full output allowance, and every row above
+the planned ceiling. Exit code 1 with a report means at least one row exceeds
+that ceiling. Keep the frozen selection intact when choosing a runtime that can
+cover it. The same renderer checks both assistant label boundaries and token
+duplicates. Base scoring still applies its development and budget gates.
 
 ## Freeze before development
 

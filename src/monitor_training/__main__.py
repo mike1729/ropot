@@ -26,6 +26,10 @@ def main():
     command.add_argument("--expected-contract-sha256", required=True)
     command.add_argument("--verdict-mode", choices=("forced_choice", "generated"),
                          help="Override the prepared dataset's default verdict mode")
+    command = commands.add_parser("preflight-view", help="Check all selected rows against the inference ceiling on CPU")
+    for name in ("prepared-root", "export-root", "tokenizer-root", "inference-settings"):
+        command.add_argument(f"--{name}", type=Path, required=True)
+    command.add_argument("--expected-prepared-sha256", required=True)
     command = commands.add_parser("preflight-smoke", help="Check construction tokens and smoke budget on CPU")
     for name in ("prepared-root", "export-root", "tokenizer-root", "inference-settings", "settings"):
         command.add_argument(f"--{name}", type=Path, required=True)
@@ -56,6 +60,12 @@ def main():
                        expected_contract_sha256=args.expected_contract_sha256, verdict_mode=args.verdict_mode)
         print(json.dumps(result, indent=2))
         raise SystemExit(0 if result["passed"] else 2 if result["status"] == "incomplete" else 1)
+    elif args.command == "preflight-view":
+        from .preflight import preflight_view
+        result = preflight_view(args.prepared_root, args.export_root, args.tokenizer_root, args.inference_settings,
+                                expected_prepared_sha256=args.expected_prepared_sha256)
+        print(json.dumps(result, indent=2))
+        raise SystemExit(0 if result["passed"] else 1)
     elif args.command == "preflight-smoke":
         from .smoke import preflight_smoke
         result = preflight_smoke(args.prepared_root, args.export_root, args.tokenizer_root,

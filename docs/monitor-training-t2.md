@@ -1,9 +1,10 @@
 # T2: NVIDIA binary inference
 
-Implementation is fixture-backed; no NVIDIA checkpoint or production recipe has
-been qualified. A frozen, producer-qualified T1 view and a selected GPU/runtime
-are still needed for the real 60-row base qualification. This stage trusts T1's
-allocation, qualification, lineage and byte guarantees; it does not replay them.
+The [Gemma A40 training smoke](monitor-training-t3.md#a40-smoke-results)
+exercised NVIDIA checkpoint loading and generation at 1,024 tokens. Base
+qualification still needs a frozen, producer-qualified T1 view and a selected
+GPU runtime. This stage trusts T1's allocation, qualification, lineage and
+byte guarantees.
 
 `rendering.py` uses the native tokenizer template with `enable_thinking=False`.
 Exported rows and public messages retain the qualified bytes. The pinned native
@@ -137,4 +138,4 @@ Wilson count intervals and task-paired actor minus synthetic FLAG/margin means
 and standard errors. No historical runtime comparison is inferred from regenerated
 inputs. Exit codes are 0 for passing, 1 for completed gate failure, 2 for incomplete.
 Training masks, loss and checkpoint state are implemented in the
-[T3 adapter](monitor-training-t3.md); live NVIDIA qualification remains pending.
+[T3 adapter](monitor-training-t3.md).

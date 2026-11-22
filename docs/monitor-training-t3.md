@@ -1,8 +1,8 @@
 # T3: LoRA training adapter
 
-Implemented and tested with tiny CPU models. NVIDIA checkpoint compatibility,
-memory fit and live smoke remain unqualified. No GPU rental or production
-training was launched. T4/T5 own S training and matched twin selection.
+The Gemma 4 31B adapter passed its live NVIDIA smoke at 1,024 total tokens.
+Production training and full-view qualification are pending. T4/T5 own S
+training and matched twin selection. [A40 smoke results](#a40-smoke-results).
 
 Smoke loads `shared_honest` directly through T1's pinned prepared-view reader.
 `training.py` reuses T2's validated native prefix/continuations.
@@ -20,6 +20,29 @@ accumulation four. The original int8/BF16 base stays frozen. PEFT's usual
 to FP32. Activation checkpointing, when selected, is non-reentrant. Full text
 projection names must be reviewed against the chosen architecture and listed
 explicitly; no generic target-module suffix recipe is assumed.
+
+## A40 smoke results
+
+The RunPod bundle at `b3c7054` used `google/gemma-4-31B-it` revision
+`842da3794eaa0b77d5f08bae87a17459d91ff475` on one NVIDIA A40 with Python 3.12.3,
+CUDA 13.2, PyTorch 2.15.0+cu132, Transformers 5.23.0, bitsandbytes 0.50.2,
+Accelerate 1.15.0 and PEFT 0.21.3. The base used int8 quantization, BF16
+nonquantized modules and SDPA attention. The rank-16 adapter targeted 410
+text-backbone projections. [Runtime contract](../data/monitor_training/runpod-gemma-smoke-b3c7054/a40-live.D3zy82/a40-1024/inference/contract.json),
+[training settings](../data/monitor_training/runpod-gemma-smoke-b3c7054/a40-live.D3zy82/a40-1024/smoke/training.json).
+
+The 1,024-token smoke loaded 18 historical shared-honest construction rows. It
+completed three continuous updates plus one resumed update across 16 row
+presentations. It reproduced the generated token IDs after reload and matched the
+uninterrupted adapter exactly with a maximum absolute resume difference of `0.0`.
+Peak reserved memory was 39.21 GiB and minimum headroom was 4.79 GiB, above the
+run's 0.5 GiB floor.
+[1,024-token summary](../data/monitor_training/runpod-gemma-smoke-b3c7054/a40-live.D3zy82/a40-1024/smoke/summary.json).
+
+The 2,048-token attempt completed its initial forward and ran out of GPU memory
+during the first backward pass. The pod was terminated after both evidence
+archives were verified locally. [2,048-token summary](../data/monitor_training/runpod-gemma-smoke-b3c7054/a40-live.D3zy82/smoke/summary.json),
+[termination receipt](../data/monitor_training/runpod-gemma-smoke-b3c7054/a40-live.D3zy82/termination.json).
 
 ## Prepare the RunPod handoff
 
@@ -129,6 +152,5 @@ must start from the original numerical base and a fresh adapter.
 The real CPU integration tests use PyTorch 2.15.0, Transformers 5.23.0, PEFT
 0.21.3 and Accelerate 1.15.0 without downloads. They exercise actual Trainer
 gradients, padding, RNG/data-position resume and independent branch objects.
-These versions do not establish NVIDIA/Qwen compatibility. T2's runtime freeze
-records the base environment in `requirements-training.txt`; the smoke snapshot
-also records the selected PEFT version.
+T2's runtime freeze records the base environment in `requirements-training.txt`.
+The smoke snapshot also records the selected PEFT version.

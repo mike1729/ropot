@@ -51,6 +51,32 @@ sizes and edit types separately by generator. The archived pilot code holds the
 exact prompts, limits and review vocabulary; freeze them with the generation
 recipe before main-run acquisition.
 
+### Providers for the next acquisition
+
+For actor attacks and repairs, use Gemma 4 31B through OpenRouter on the Parasail
+FP8 route `parasail/fp8`, with fallback disabled. New repairs also use Parasail
+when the original Gemma attack came from DeepInfra. For donor attacks and
+transplants, keep the existing DeepInfra Qwen 3.8 27B runtime. The
+[provider selection](support/whole-program-next-providers.json) records the route
+and the Qwen runtime hash. OpenRouter lists the dated Gemma deployment under
+that exact route. [OpenRouter endpoint catalog](https://openrouter.ai/api/v1/models/google/gemma-4-31b-it/endpoints)
+
+In the 20 November 2026 first-submission smokes, Parasail passed all seven
+distinct tasks with an approved confirmation32 Gemma attack. Task 1267 failed
+blinded review on its first call and passed on a repeat of the exact request
+with a different program. Both smokes used the archived prompts and seeds,
+the 30,000-token cap, named-witness certification and independent spot checks.
+The four-request batch took 216 seconds and the five-request batch took 118.
+
+The next campaign needs a worker that binds this route in a versioned generation
+recipe, verifies the provider in saved replies and qualifies the repair path and
+production concurrency before dispatch. Use a new Gemma generator identity for
+Parasail. The frozen 100+50 campaign and its 12 confirmation32 replay triples
+retain the identities that produced the saved replies. In the supplemental
+continuation, a switched repair records its own Parasail generator and the
+hash of the original attack. A mixed-provider export must represent those
+identities and account for replay eligibility.
+
 ## Data separation and twin targets
 
 Allocate tasks to training, development, confirmation, corrections and evaluation

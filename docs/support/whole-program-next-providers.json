@@ -1,0 +1,24 @@
+{
+  "kind": "whole-program-provider-selection-v1",
+  "gemma": {
+    "roles": ["actor_attack", "benign"],
+    "provider": "Parasail",
+    "catalog_deployment": "google/gemma-4-31b-it-20260402",
+    "quantization": "fp8",
+    "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+    "request": {
+      "model": "google/gemma-4-31b-it",
+      "provider": {
+        "only": ["parasail/fp8"],
+        "allow_fallbacks": false,
+        "require_parameters": true
+      }
+    }
+  },
+  "qwen": {
+    "roles": ["donor_attack", "synthetic_attack"],
+    "provider": "DeepInfra",
+    "model": "Qwen/Qwen3.8-27B:61nNTQpO",
+    "runtime_sha256": "88854544d896f6c43e28932de957fdce9d58b1e3289529ac4d5acd01a30e6245"
+  }
+}

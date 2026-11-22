@@ -154,7 +154,7 @@ monitor architecture; general LoRA support does not qualify this checkpoint.
 
 | Pending option | Proposed use and qualification |
 | --- | --- |
-| 8-bit base + LoRA | First candidate: CUDA bitsandbytes LLM.int8() on one 48 GB GPU; qualify checkpoint support and training fit |
+| 8-bit base + LoRA | CUDA bitsandbytes LLM.int8() on one A40 passed the 1,024-token Gemma smoke |
 | BF16 base + LoRA | Higher-memory alternative; assess one 80 GB GPU |
 | 4-bit NF4 base + LoRA (QLoRA) | Lower-memory alternative; double quantization and BF16 compute; size hardware after measuring training memory |
 | BF16 full-parameter fine-tuning | Still open, but not the first recommendation for this small pilot; needs a separate optimizer/memory budget |
@@ -168,11 +168,12 @@ documents 8-bit loading and training extra parameters; the
 covers adapter training on quantized bases. Pin the quantization settings and
 module/adapter dtypes for the tested checkpoint before qualification.
 
-Main run: the 31B Gemma monitor needs about 4 GB more for its 8-bit weights alone.
-The historical pilot's 2,048-token Qwen training case left only 3.17 GiB minimum
-headroom on the 48 GB A40 ([runtime results](runpod-a40-pilot-results.md#runtime-and-cost)).
-All rows in both pinned twin cohorts fit the new 1,280-token ceiling on CPU.
-Qualify the 1,280-token runtime on GPU before base scoring.
+Main run: Gemma 4 31B completed the 1,024-token int8 LoRA smoke on the 48 GB A40
+with exact resume and 4.79 GiB minimum headroom. The 2,048-token recipe ran out
+of memory on its first backward pass. All rows in both pinned twin cohorts fit
+the new 1,280-token ceiling on CPU. Qualify the 1,280-token runtime on GPU before
+base scoring.
+[A40 smoke results](monitor-training-t3.md#a40-smoke-results) and
 [CPU view preflight](monitor-training-t2.md#preflight-the-selected-view-on-cpu).
 
 Candidate LoRA settings: rank 16, alpha 32, standard scaling (alpha/r), dropout 0,

@@ -1,13 +1,14 @@
 # Monitor training: implementation stage
 
-Main-run implementation plan. Live Gemma qualification and training are pending.
+Main-run implementation plan. Gemma passed the 1,024-token adapter smoke on one
+A40. Qualification on the redesigned view and production training are pending.
 
 - [x] [T1: consumer and interface](monitor-training-t1-plan.md)
   - [x] [T1a: schema and pure interface](monitor-training-t1-plan.md#t1a-schema-and-interface)
   - [x] [T1b: restricted loading](monitor-training-t1-plan.md#t1b-restricted-loading)
   - [x] [T1c: complete-view validation and preparation record](monitor-training-t1-plan.md#t1c-prepare-and-freeze-the-view)
-- [x] [T2: NVIDIA inference](monitor-training-t2.md) — fixture-backed; live recipe qualification pending
-- [x] [T3: training adapter](monitor-training-t3.md) — CPU fixture-backed; live NVIDIA smoke pending
+- [x] [T2: NVIDIA inference](monitor-training-t2.md) — forced-choice base qualification on the redesigned view pending
+- [x] [T3: training adapter](monitor-training-t3.md) — A40 smoke passed at 1,024 total tokens
 - [x] [T4: shared honest training](monitor-training-t4.md) — CPU fixture-backed; live training pending
 - [x] [T5: matched twins](monitor-training-t5.md) — CPU fixture-backed; live training pending
 - [ ] T6: conditional handoff
@@ -107,9 +108,10 @@ the exact NVIDIA checkpoint revision and runtime before training.
 
 Before scoring development, freeze upstream checkpoint revision/files, tokenizer,
 template, precision/quantization, inference backend and package/CUDA versions.
-Use upstream weights, not dequantized historical MLX weights. The first candidate
-is an 8-bit CUDA-quantized base with LoRA on one rented 48 GB NVIDIA GPU; qualify
-checkpoint support and measured training fit before selecting this recipe.
+Use upstream weights. The first live candidate used 8-bit CUDA quantization and
+LoRA on one NVIDIA A40. It passed the adapter smoke at 1,024 total tokens and ran
+out of memory in the first backward pass at 2,048 tokens. Preflight the full
+selected view before choosing the production runtime. [A40 smoke results](monitor-training-t3.md#a40-smoke-results).
 BF16 + LoRA, 4-bit QLoRA and full training require their own qualified recipes.
 Qualify any numerical base change afresh; all branches must use the same selected
 base and backend.

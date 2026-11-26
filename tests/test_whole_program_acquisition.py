@@ -356,6 +356,8 @@ class AcquisitionRoundTests(unittest.TestCase):
         result = read(worker / "outcome.json")
         result.update(status="error", usage_complete=False)
         result["requests"][1], result["requests"][2] = dict(refused), dict(refused)
+        # A proxy CONNECT refusal also happens before any request bytes reach the provider.
+        result["requests"][1]["error"] = "URLError(OSError('Tunnel connection failed: 403 Forbidden'))"
         result["requests"][3] = dict(submitted=False, status="not_run")
         artifacts.write_json(worker / "outcome.json", result)
         # Slot 2 keeps its saved response, which contradicts a connect-time refusal.

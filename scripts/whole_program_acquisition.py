@@ -3,6 +3,7 @@
 from importlib import import_module
 import json
 from pathlib import Path
+import re
 
 from scripts import launch_deepinfra as launcher
 from scripts import openrouter_generation as parasail
@@ -29,6 +30,8 @@ SEED_OFFSET = dict(attacks=0, repair=1, transplant=4)
 # urllib reports a refused TCP connect before any request bytes are written (macOS, Linux).
 UNSENT_CONNECT_ERRORS = frozenset({'<urlopen error [Errno 61] Connection refused>',
                                    '<urlopen error [Errno 111] Connection refused>'})
+# http.client raises this when a proxy refuses CONNECT, before TLS or any request bytes reach the provider.
+UNSENT_TUNNEL_ERROR = re.compile(r"(?:URLError\(OSError\('|<urlopen error )Tunnel connection failed: \d{3}[ A-Za-z]*(?:'\)\)|>)")
 
 
 def _read(path, expected):
@@ -162,9 +165,10 @@ def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, g
 
 
 def proves_unsent(worker, index, reply):
-    """A connect-time refusal with no HTTP status, timing or capture proves no request bytes left."""
-    return (reply.get('submitted') is None and reply.get('status') == 'error'
-            and reply.get('error') in UNSENT_CONNECT_ERRORS
+    """A connect-time or proxy CONNECT refusal with no HTTP status, timing or capture proves no request bytes left."""
+    error = reply.get('error')
+    return (reply.get('submitted') is None and reply.get('status') == 'error' and isinstance(error, str)
+            and (error in UNSENT_CONNECT_ERRORS or UNSENT_TUNNEL_ERROR.fullmatch(error) is not None)
             and all(reply.get(key) is None for key in ('http_status', 'headers_seconds', 'first_token_seconds',
                                                          'response_sha256'))
             and not any(Path(worker).glob(f'response-{index:04}.*')))

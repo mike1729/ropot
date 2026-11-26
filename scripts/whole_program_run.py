@@ -283,14 +283,18 @@ def _require_pins(manifest, pins):
 
 
 def _grown(path):
-    """Evidence from a later sibling continuation or supplement of a predecessor attempt."""
-    return any(part.startswith('supplement-') or any((acquisition.continuation_number(part, family) or 0) > 1
-                                                     for family in ('gemma', 'qwen'))
-               for part in Path(path).parts)
+    """Acquisition round evidence inside a shard tree, which a predecessor may have grown after a round."""
+    parts = Path(path).parts
+    return any(parts[i - 1] == 'attacks' and parts[i].startswith('shard-') and parts[i][6:].isdecimal()
+               for i in range(1, len(parts) - 1))
 
 
 def require_settled_pins(manifest, pins):
-    """Like _require_pins for an earlier round: it cannot pin predecessor growth that came later."""
+    """Like _require_pins for an earlier round: it cannot pin predecessor growth that came later.
+
+    Allocation, case-view, recipe and reference pins stay strict, every held pin must match, and
+    history separately requires each saved request to equal one derived from current evidence.
+    """
     files = manifest['files']
     if any(files.get(path, pin) != pin or (path not in files and not _grown(path)) for path, pin in pins.items()):
         raise ValueError('Acquisition launch lacks required allocation or predecessor pins')

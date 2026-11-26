@@ -380,11 +380,14 @@ class WholeProgramRunTests(unittest.TestCase):
         base = '/runs/a/attacks/shard-04/repair'
         manifest = dict(files={f'{base}/attempt.json': 'a' * 64})
         grown = {f'{base}/continue-gemma-2/attempt.json': 'b' * 64,
-                 f'{base}/attempt-2/supplement-1/launch/launch.json': 'c' * 64}
+                 f'{base}/attempt-2/supplement-1/launch/launch.json': 'c' * 64,
+                 f'{base}/attempt-2/attempt.json': 'f' * 64}
         run.require_settled_pins(manifest, {f'{base}/attempt.json': 'a' * 64, **grown})
         with self.assertRaisesRegex(ValueError, 'predecessor pins'):
             run._require_pins(manifest, grown)
-        for pins in ({f'{base}/attempt.json': 'd' * 64}, {f'{base}/continue-gemma/attempt.json': 'e' * 64}):
+        for pins in ({f'{base}/attempt.json': 'd' * 64}, {'/runs/a/inputs/allocation.json': 'e' * 64},
+                     {'/runs/a/attacks/shard-04.case-views/tasks.json': 'e' * 64},
+                     {'/runs/a/references/4231/proof.eval': 'e' * 64}):
             with self.subTest(pins=pins), self.assertRaisesRegex(ValueError, 'predecessor pins'):
                 run.require_settled_pins(manifest, pins)
 

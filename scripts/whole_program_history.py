@@ -35,7 +35,35 @@ def _checked_triple(triple, shard, identifier):
 
 
 def _settled_round(directory, stage, attempt, cells, campaign, pins, *, continuation=None, predecessor=None):
-    """Read a logical attempt, folding in only its proven never-sent continuations."""
+    """Read a logical attempt across its base round and any supplements for a worklist that grew later."""
+    if continuation is not None or stage == 'attacks':
+        return _settled_physical(directory, stage, attempt, cells, campaign, pins,
+                                 continuation=continuation, predecessor=predecessor)
+    supplements, _ = run.supplement_paths(directory)
+    if not supplements:
+        return _settled_physical(directory, stage, attempt, cells, campaign, pins)
+    by_id = {cell['task']['task_id']: cell for cell in cells}
+    rows, accepted, covered = {}, {}, set()
+    for path in [directory, *supplements]:
+        manifest_path = path / 'launch' / 'launch.json'
+        manifest = acquisition._read(manifest_path, artifacts.digest(manifest_path))
+        plan = acquisition._read(path / 'plan.json', manifest['files'][str(path / 'plan.json')])
+        identifiers = [row['task_id'] for row in plan['roster']]
+        if (covered.intersection(identifiers) or set(identifiers) - by_id.keys()
+                or [i for i in by_id if i in set(identifiers)] != identifiers):
+            raise ValueError(f'Saved acquisition round differs from its canonical worklist: {path}')
+        covered.update(identifiers)
+        later, later_accepted = _settled_physical(path, stage, attempt, [by_id[i] for i in identifiers],
+                                                  campaign, pins)
+        rows.update(later)
+        accepted.update(later_accepted)
+    if covered != by_id.keys():
+        raise ValueError(f'Supplement the grown editor worklist before settling {directory}')
+    return rows, accepted
+
+
+def _settled_physical(directory, stage, attempt, cells, campaign, pins, *, continuation=None, predecessor=None):
+    """Read one physical round, folding in only its proven never-sent continuations."""
     launch = directory / 'launch'
     manifest_path, plan_path = launch / 'launch.json', directory / 'plan.json'
     if any(path.resolve(strict=True) != path for path in (manifest_path, plan_path)):
@@ -72,22 +100,39 @@ def _settled_round(directory, stage, attempt, cells, campaign, pins, *, continua
         _check_evidence(row['evidence'], directory)
         if 'review' in row:
             _check_evidence(row['review'], directory)
+    replies = None
     for family, role in roles.items():
-        missing = [cell for cell in cells if rows[cell['task']['task_id'], role]['status'] == 'not_run']
-        child = directory / f'continue-{family}'
-        if missing:
-            if not child.is_dir():
-                raise ValueError(f'Continue never-submitted {family} slots before settling {directory}')
-            proof = {str(path): evidence[str(path)] for path in (manifest_path, plan_path, launch / 'outcome.json')}
-            for cell in missing:
+        statuses = {cell['task']['task_id']: rows[cell['task']['task_id'], role]['status'] for cell in cells}
+        if 'submission_unknown' in statuses.values():
+            # A provably unsent unknown submission is a never-submitted slot, like not_run.
+            replies = replies or acquisition.receive_round(directory, expected_launch_sha256=launch_sha)
+            unsent = acquisition.never_sent(directory, plan, replies, family)
+        else:
+            unsent = {i for i, status in statuses.items() if status == 'not_run'}
+        remaining = [cell for cell in cells if cell['task']['task_id'] in unsent]
+        siblings, _ = acquisition.continuation_paths(directory, family)
+        if not remaining and siblings:
+            raise ValueError(f'Unexpected continuation without never-submitted slots: {siblings[0]}')
+        base_proof = {str(path): evidence[str(path)] for path in (manifest_path, plan_path, launch / 'outcome.json')}
+        for child in siblings:
+            child_manifest_path = child / 'launch' / 'launch.json'
+            child_manifest = acquisition._read(child_manifest_path, artifacts.digest(child_manifest_path))
+            child_plan = acquisition._read(child / 'plan.json', child_manifest['files'][str(child / 'plan.json')])
+            identifiers = {row['task_id'] for row in child_plan['roster']}
+            subset = [cell for cell in remaining if cell['task']['task_id'] in identifiers]
+            if len(subset) != len(identifiers):
+                raise ValueError(f'Continuation covers slots outside the never-submitted set: {child}')
+            proof = dict(base_proof)
+            for cell in subset:
                 ref = rows[cell['task']['task_id'], role]['evidence']
                 proof[ref['path']] = ref['sha256']
-            later, later_accepted = _settled_round(child, stage, attempt, missing, campaign, pins,
+            later, later_accepted = _settled_round(child, stage, attempt, subset, campaign, pins,
                                                   continuation=family, predecessor=proof)
             rows.update(later)
             accepted.update(later_accepted)
-        elif child.exists() or child.is_symlink():
-            raise ValueError(f'Unexpected continuation without never-submitted slots: {child}')
+            remaining = [cell for cell in remaining if cell['task']['task_id'] not in identifiers]
+        if remaining:
+            raise ValueError(f'Continue never-submitted {family} slots before settling {directory}')
     for row in rows.values():
         if row['status'] == 'verification_error' and row['attempt_evidence']['path'] == str(report_path) and not report.get('recovery'):
             raise ValueError(f'Recover sandbox failures before settling {directory}')

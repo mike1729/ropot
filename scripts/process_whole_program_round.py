@@ -5,6 +5,7 @@ from fcntl import LOCK_EX, flock
 from importlib import import_module
 from functools import partial
 from pathlib import Path
+import re
 
 from scripts import whole_program_acquisition as acquisition
 from scripts import whole_program_review as reviews
@@ -66,7 +67,9 @@ def _canonical_successors(directory):
     if not directory.is_relative_to(root):
         return None, []
     parts = directory.relative_to(root).parts
-    while parts and parts[-1] in ('continue-gemma', 'continue-qwen'):
+    # Continuations and supplements belong to the logical attempt that contains them.
+    while parts and (any(acquisition.continuation_number(parts[-1], family) for family in ('gemma', 'qwen'))
+                     or re.fullmatch(r'supplement-[1-9][0-9]*', parts[-1])):
         parts = parts[:-1]
     if len(parts) < 3 or parts[1] != 'attacks' or not parts[2].startswith('shard-'):
         return None, []

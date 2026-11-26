@@ -344,6 +344,48 @@ class AcquisitionRoundTests(unittest.TestCase):
         self.assertEqual(child_replies[20]["donor_attack"]["status"], "completed")
         self.assertNotIn("actor_attack", child_replies[20])
 
+    def test_provably_unsent_unknown_submission_is_resent_by_a_sibling_continuation(self):
+        directory = self.root / "attacks"
+        task_ids = [87, 12, 91, 20]
+        cells = [self.cell(task_id) for task_id in task_ids]
+        pin = self.prepare(directory, "attacks", cells)
+        self.fixture_outcome(directory, pin)
+        launch, worker = directory / "launch", directory / "launch" / "qwen"
+        refused = dict(submitted=None, status="error", error="<urlopen error [Errno 61] Connection refused>",
+                       http_status=None, headers_seconds=None, first_token_seconds=None, response_sha256=None)
+        result = read(worker / "outcome.json")
+        result.update(status="error", usage_complete=False)
+        result["requests"][1], result["requests"][2] = dict(refused), dict(refused)
+        result["requests"][3] = dict(submitted=False, status="not_run")
+        artifacts.write_json(worker / "outcome.json", result)
+        # Slot 2 keeps its saved response, which contradicts a connect-time refusal.
+        for name in ("reply-0001.txt", "response-0001.json", "reply-0002.txt", "reply-0003.txt",
+                     "request-0003.json", "response-0003.json"):
+            (worker / name).unlink()
+        outcome_path = launch / "outcome.json"
+        outcome = dict(read(outcome_path), status="error", usage_complete=False)
+        launcher._collect_round(read(launch / "launch.json")["rounds"]["qwen"], outcome["rounds"]["qwen"])
+        artifacts.write_json(outcome_path, outcome)
+        received = acquisition.receive_round(directory, expected_launch_sha256=pin)
+        self.assertEqual([received[i]["donor_attack"]["status"] for i in task_ids],
+                         ["completed", "submission_unknown", "submission_unknown", "not_run"])
+
+        with patch.object(acquisition, "proves_unsent", return_value=False):
+            first, _ = self.continue_family(directory, pin, "qwen", cells)
+        self.assertEqual(first, directory / "continue-qwen")
+        self.assertEqual([row["task_id"] for row in read(first / "plan.json")["roster"]], [20])
+        second, _ = self.continue_family(directory, pin, "qwen", cells)
+        self.assertEqual(second, directory / "continue-qwen-2")
+        self.assertEqual([row["task_id"] for row in read(second / "plan.json")["roster"]], [12])
+        manifest = read(second / "launch" / "launch.json")
+        self.assertEqual(manifest["files"][str(first / "launch" / "launch.json")],
+                         artifacts.digest(first / "launch" / "launch.json"))
+        self.assertEqual(read(manifest["rounds"]["qwen"]["round_file"])["requests"],
+                         [received[12]["donor_attack"]["request"]])
+        with self.assertRaises(FileExistsError):
+            self.continue_family(directory, pin, "qwen", cells)
+        self.assertEqual(acquisition.receive_round(directory, expected_launch_sha256=pin), received)
+
     def test_continuation_validates_all_frozen_cells_before_preparing(self):
         directory = self.root / "never-started"
         first, second = self.cell(87), self.cell(12)

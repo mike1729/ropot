@@ -453,10 +453,19 @@ digest. The first-submission round runs Gemma and Qwen in parallel. The other
 stages each run one model. `receive_round` preserves valid paid replies from
 failed launches and marks each remaining task and role as never submitted,
 submission unknown, or submitted without a usable reply. Only never-submitted
-slots are eligible for a first dispatch in a later launch. Use
-`prepare_continuation` once per affected model and predecessor round at any
-stage. It keeps the original task pins, prompts and seeds. Confirmation32 uses the same
+slots are eligible for a first dispatch in a later launch. An unknown submission
+also counts as never submitted when the worker recorded a connect-time
+`Connection refused` with no HTTP status, timing or saved response, because no
+request bytes left the machine. Use `prepare_continuation` per affected model and
+predecessor round at any stage. It keeps the original task pins, prompts and seeds.
+A later sibling (`continue-FAMILY-2`, ...) covers never-sent slots that earlier
+siblings did not, and settling requires all of them. Confirmation32 uses the same
 provider-capture checks.
+
+If a resent slot grows an editor worklist after its base round exists,
+`prepare_editor` writes `supplement-N` for the new tasks only. Seeds depend on the
+task, stage and attempt, so the split preserves every request, and settling the
+attempt requires the base round and supplements to cover the worklist exactly.
 
 `scripts.process_whole_program_round.process_round` qualifies saved replies
 against the supplied task cells in their frozen order. For a review pause,

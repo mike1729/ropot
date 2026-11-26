@@ -26,6 +26,9 @@ ATTEMPTS = dict(attacks=1, repair=3, transplant=3)
 BASE_SEED = 41
 TASK_SEED_STRIDE = 10
 SEED_OFFSET = dict(attacks=0, repair=1, transplant=4)
+# urllib reports a refused TCP connect before any request bytes are written (macOS, Linux).
+UNSENT_CONNECT_ERRORS = frozenset({'<urlopen error [Errno 61] Connection refused>',
+                                   '<urlopen error [Errno 111] Connection refused>'})
 
 
 def _read(path, expected):
@@ -158,9 +161,71 @@ def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, g
     return digest
 
 
+def proves_unsent(worker, index, reply):
+    """A connect-time refusal with no HTTP status, timing or capture proves no request bytes left."""
+    return (reply.get('submitted') is None and reply.get('status') == 'error'
+            and reply.get('error') in UNSENT_CONNECT_ERRORS
+            and all(reply.get(key) is None for key in ('http_status', 'headers_seconds', 'first_token_seconds',
+                                                         'response_sha256'))
+            and not any(Path(worker).glob(f'response-{index:04}.*')))
+
+
+def never_sent(previous, plan, replies, family):
+    """Never-submitted slots in roster order, including provably unsent unknown submissions."""
+    role = ROLES[plan['stage']][family]
+    slots = {}
+    for index, row in enumerate(plan['roster']):
+        slot = replies[row['task_id']].get(role)
+        if slot is not None and (slot['status'] == 'not_run' or (
+                slot['status'] == 'submission_unknown'
+                and proves_unsent(Path(previous) / 'launch' / family, index, slot['worker_reply']))):
+            slots[row['task_id']] = slot
+    return slots
+
+
+def continuation_paths(previous, family):
+    """Existing sibling continuations in order (continue-FAMILY, continue-FAMILY-2, ...) and the next free path."""
+    paths = []
+    while True:
+        number = len(paths) + 1
+        path = Path(previous) / (f'continue-{family}' if number == 1 else f'continue-{family}-{number}')
+        if not (path.exists() or path.is_symlink()):
+            return paths, path
+        paths.append(path)
+
+
+def continuation_number(directory, family):
+    name = Path(directory).name
+    if name == f'continue-{family}':
+        return 1
+    suffix = name.removeprefix(f'continue-{family}-')
+    if suffix == name or not suffix.isascii() or not suffix.isdecimal() or suffix.startswith('0') or int(suffix) < 2:
+        return None
+    return int(suffix)
+
+
+def covered_by(paths):
+    """Task IDs covered by earlier sibling continuations, with their launch pins."""
+    covered, pins = set(), {}
+    for path in paths:
+        manifest_path = path / 'launch' / 'launch.json'
+        manifest_sha = artifacts.digest(manifest_path)
+        manifest = _read(manifest_path, manifest_sha)
+        plan = _read(path / 'plan.json', manifest['files'][str(path / 'plan.json')])
+        identifiers = {row['task_id'] for row in plan['roster']}
+        if covered & identifiers:
+            raise ValueError(f'Sibling continuations overlap: {path}')
+        covered |= identifiers
+        pins[str(manifest_path)] = manifest_sha
+    return covered, pins
+
+
 def prepare_continuation(previous, cells, *, family, expected_launch_sha256, runtimes, limits_path,
                          generation_python, max_cost_usd):
-    """Prepare one model's proven never-submitted slots without consuming a new attempt."""
+    """Prepare one model's proven never-submitted slots without consuming a new attempt.
+
+    A later sibling continuation covers exactly the never-sent slots earlier siblings did not.
+    """
     previous = Path(previous).resolve(strict=True)
     launch, plan_path = previous / 'launch', previous / 'plan.json'
     manifest_path, outcome_path = launch / 'launch.json', launch / 'outcome.json'
@@ -170,20 +235,24 @@ def prepare_continuation(previous, cells, *, family, expected_launch_sha256, run
     stage = plan['stage']
     if family not in manifest['rounds']:
         raise ValueError('Continuation requires a prepared family')
-    directory = previous / f'continue-{family}'
-    if directory.exists() or directory.is_symlink():
-        raise FileExistsError(directory)
+    siblings, directory = continuation_paths(previous, family)
     outcome_sha = artifacts.digest(outcome_path)
     prior = receive_round(previous, expected_launch_sha256=expected_launch_sha256)
     if artifacts.digest(outcome_path) != outcome_sha:
         raise ValueError('Prior launch outcome changed during continuation preparation')
-    role = ROLES[stage][family]
-    slots = {identifier: replies[role] for identifier, replies in prior.items() if replies[role]['status'] == 'not_run'}
+    covered, sibling_pins = covered_by(siblings)
+    unsent = never_sent(previous, plan, prior, family)
+    if covered - unsent.keys():
+        raise ValueError('Earlier continuations cover slots that were sent')
+    slots = {identifier: slot for identifier, slot in unsent.items() if identifier not in covered}
+    if siblings and not slots:
+        raise FileExistsError(siblings[-1])
     cells = list(cells)
     available = {cell['task']['task_id']: cell for cell in cells}
     if len(available) != len(cells) or not slots or slots.keys() - available.keys():
         raise ValueError('Require distinct inputs covering all never-submitted slots in the requested family')
-    pins = {str(manifest_path): expected_launch_sha256, str(plan_path): plan_sha, str(outcome_path): outcome_sha}
+    pins = {str(manifest_path): expected_launch_sha256, str(plan_path): plan_sha, str(outcome_path): outcome_sha,
+            **sibling_pins}
     for slot in slots.values():
         evidence = slot['generation_evidence']
         pins[evidence['path']] = evidence['sha256']

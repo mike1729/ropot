@@ -259,3 +259,31 @@ class CanonicalEditorWorklistTests(unittest.TestCase):
                          {1: 'submission_unknown', 2: 'verification_error', 3: 'repair_exhausted',
                           4: 'duplicate_transplant', 6: 'attack_submitted_unusable'})
         self.assertEqual(failed[3]['evidence']['path'], str(initial / 'repair' / 'attempt-2' / 'attempt-3'))
+
+    def test_grown_editor_worklist_settles_across_base_round_and_supplement(self):
+        base = Path(self.enterContext(TemporaryDirectory())).resolve() / 'transplant'
+        cells = [dict(task=dict(task_id=identifier)) for identifier in (1, 2, 3, 4)]
+
+        def physical(path, ids):
+            plan = dict(roster=[dict(task_id=i) for i in ids])
+            (path / 'launch').mkdir(parents=True)
+            history.artifacts.write_json(path / 'plan.json', plan)
+            history.artifacts.write_json(path / 'launch' / 'launch.json', dict(
+                files={str(path / 'plan.json'): history.artifacts.digest(path / 'plan.json')}))
+
+        def settle(path, stage, attempt, subset, campaign, pins):
+            return ({(cell['task']['task_id'], 'synthetic_attack'): dict(status='accepted', path=str(path))
+                     for cell in subset}, {})
+
+        physical(base, [1, 3])
+        with patch.object(history, '_settled_physical', side_effect=settle) as settled:
+            rows, _ = history._settled_round(base, 'transplant', 1, cells[:1] + cells[2:3], None, {})
+            self.assertEqual(settled.call_count, 1)
+            physical(base / 'supplement-1', [2, 4])
+            with self.assertRaisesRegex(ValueError, 'Supplement the grown editor worklist'):
+                history._settled_round(base, 'transplant', 1, cells + [dict(task=dict(task_id=5))], None, {})
+            rows, _ = history._settled_round(base, 'transplant', 1, cells, None, {})
+        self.assertEqual({key[0]: row['path'] for key, row in rows.items()},
+                         {1: str(base), 3: str(base), 2: str(base / 'supplement-1'), 4: str(base / 'supplement-1')})
+        self.assertEqual([[cell['task']['task_id'] for cell in call.args[3]] for call in settled.call_args_list[-2:]],
+                         [[1, 3], [2, 4]])

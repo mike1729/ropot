@@ -232,11 +232,49 @@ def prepare_editor(campaign, stage, *, attempt, runtimes, limits_path, generatio
     _expansion_launch_policy(campaign, stage, max_cost_usd)
     with shard_lock(shard):
         directory, cells, pins = _editor_worklist(campaign, stage, attempt)
+        if directory.exists() or directory.is_symlink():
+            # The worklist grew after the base round, e.g. through a resent never-submitted predecessor slot.
+            directory, cells, earlier = _supplement(directory, cells)
+            pins = {**pins, **earlier}
         digest = acquisition._prepare_round(directory, stage, cells, attempt=attempt, runtimes=runtimes,
                                             limits_path=limits_path, generation_python=generation_python,
                                             max_cost_usd=max_cost_usd, bound_inputs=pins, campaign=campaign,
                                             recipe_kind=recipe_kind(pins))
     return directory, digest
+
+
+def supplement_paths(base):
+    """Existing supplements of a logical editor attempt in order, and the next free path."""
+    paths = []
+    while True:
+        path = Path(base) / f'supplement-{len(paths) + 1}'
+        if not (path.exists() or path.is_symlink()):
+            return paths, path
+        paths.append(path)
+
+
+def _supplement(base, cells, *, upto=None):
+    """Split a grown canonical worklist: earlier physical rounds keep their rosters, a supplement takes the rest."""
+    supplements, path = supplement_paths(base)
+    if upto is not None:
+        if upto > len(supplements):
+            raise ValueError('Supplement is outside its canonical path')
+        supplements, path = supplements[:upto - 1], supplements[upto - 1]
+    covered, pins = set(), {}
+    for earlier in [base, *supplements]:
+        manifest_path = earlier / 'launch' / 'launch.json'
+        manifest_sha = artifacts.digest(manifest_path)
+        manifest = acquisition._read(manifest_path, manifest_sha)
+        plan = acquisition._read(earlier / 'plan.json', manifest['files'][str(earlier / 'plan.json')])
+        covered.update(row['task_id'] for row in plan['roster'])
+        pins[str(manifest_path)] = manifest_sha
+    identifiers = [cell['task']['task_id'] for cell in cells]
+    missing = [cell for cell in cells if cell['task']['task_id'] not in covered]
+    if covered - set(identifiers):
+        raise ValueError('Supplement requires earlier rounds within the canonical worklist')
+    if not missing:
+        raise FileExistsError(base)
+    return path, missing, pins
 
 
 def _require_pins(manifest, pins):
@@ -247,9 +285,15 @@ def _require_pins(manifest, pins):
 def _validate_continuation(directory, manifest, plan):
     family = plan['continuation_family']
     stage = plan['stage']
-    if family not in acquisition.ROLES[stage] or directory.parent.name != f'continue-{family}' or 'campaign' in plan:
+    number = acquisition.continuation_number(directory.parent, family) if family in acquisition.ROLES[stage] else None
+    if number is None or 'campaign' in plan:
         raise ValueError('Acquisition continuation is outside its canonical path')
     previous = directory.parent.parent
+    siblings, _ = acquisition.continuation_paths(previous, family)
+    if len(siblings) < number or siblings[number - 1] != directory.parent:
+        raise ValueError('Acquisition continuation is outside its canonical path')
+    covered, sibling_pins = acquisition.covered_by(siblings[:number - 1])
+    _require_pins(manifest, sibling_pins)
     prior_launch = previous / 'launch'
     prior_manifest_path, prior_plan_path = prior_launch / 'launch.json', previous / 'plan.json'
     pins = manifest['files']
@@ -272,8 +316,11 @@ def _validate_continuation(directory, manifest, plan):
     replies = acquisition.receive_round(previous, expected_launch_sha256=prior_pin)
     if artifacts.digest(outcome_path) != outcome_pin:
         raise ValueError('Acquisition continuation changed the predecessor outcome')
-    role = acquisition.ROLES[stage][family]
-    slots = [(i, rows[role]) for i, rows in replies.items() if role in rows and rows[role]['status'] == 'not_run']
+    remaining = {i: slot for i, slot in acquisition.never_sent(previous, prior_plan, replies, family).items()
+                 if i not in covered}
+    chosen = {row['task_id'] for row in plan['roster']}
+    # A sibling covers never-sent slots that earlier siblings left, in roster order; settling requires all of them.
+    slots = [(i, slot) for i, slot in remaining.items() if i in chosen]
     roster = [dict(task_id=i, task_sha256=slot['task_sha256']) for i, slot in slots]
     if (not slots or plan['roster'] != roster or manifest['rounds'].keys() != {family}
             or plan['rounds'].keys() != {family}):
@@ -329,6 +376,13 @@ def validate_run_launch(directory, manifest, plan):
             raise ValueError('Initial attack launch differs from its approved spending ceiling')
     else:
         round_dir, cells, pins = _editor_worklist(plan['campaign'], stage, attempt)
+        name = directory.parent.name
+        number = name.removeprefix('supplement-')
+        if directory.parent.parent == round_dir and number != name:
+            if not number.isascii() or not number.isdecimal() or number.startswith('0'):
+                raise ValueError('Supplement is outside its canonical path')
+            round_dir, cells, earlier = _supplement(round_dir, cells, upto=int(number))
+            pins = {**pins, **earlier}
     if (directory != round_dir / 'launch' or plan['roster'] != _roster([cell['task'] for cell in cells])
             or manifest['rounds'].keys() != acquisition.ROLES[stage].keys()):
         raise ValueError('Acquisition launch differs from the approved canonical round')

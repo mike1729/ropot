@@ -351,6 +351,31 @@ class WholeProgramRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'predecessor never-submitted slots'):
             self.validate(child, plan=plan)
 
+    def test_connect_refused_slot_is_continued_and_sibling_paths_stay_canonical(self):
+        parent, launch_sha = self.prepare()
+        self.worker.fixture_outcome(parent, launch_sha)
+        worker = parent / 'launch/qwen'
+        qwen = fixtures.read(worker / 'outcome.json')
+        qwen.update(status='error', requests=[qwen['requests'][0], dict(
+            submitted=None, status='error', error='<urlopen error [Errno 61] Connection refused>')])
+        run.artifacts.write_json(worker / 'outcome.json', qwen)
+        for name in ('reply-0001.txt', 'response-0001.json'):
+            (worker / name).unlink()
+        outcome = fixtures.read(parent / 'launch/outcome.json')
+        outcome.update(status='error')
+        outcome['rounds']['qwen'].update(status='error', outcome_sha256=run.artifacts.digest(worker / 'outcome.json'))
+        run.artifacts.write_json(parent / 'launch/outcome.json', outcome)
+
+        child, _ = self.worker.continue_family(parent, launch_sha, 'qwen', self.cells.values())
+        self.assertEqual(child, parent / 'continue-qwen')
+        self.validate(child)
+        self.assertEqual([row['task_id'] for row in fixtures.read(child / 'plan.json')['roster']], [5001])
+        stray = parent / 'continue-qwen-3'
+        shutil.copytree(child, stray)
+        with self.assertRaisesRegex(ValueError, 'outside its canonical path'):
+            run._validate_continuation(stray / 'launch', fixtures.read(child / 'launch/launch.json'),
+                                       fixtures.read(child / 'plan.json'))
+
 
 if __name__ == '__main__':
     unittest.main()

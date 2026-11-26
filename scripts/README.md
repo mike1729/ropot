@@ -51,7 +51,9 @@ Intake rechecks the saved request and stream before qualification. A pre-stream
 401, 402 or 429 retains its error body and leaves the slot eligible for the pinned
 continuation once the key, credit or rate limit is fixed. Other HTTP errors keep
 their bodies, but the slot stays unresolved because a resend would recur or could
-duplicate a request.
+duplicate a request. A connect-time `Connection refused` with no HTTP status, timing or
+saved response sent nothing, so its slot is continued like a never-submitted one; keep
+launches attached to the session that owns the network route.
 
 Before freezing the recipe, set `CONCURRENCY` from the live ramp. Run it while no
 Gemma shard is active; it is a paid run that needs `OPENROUTER_API_KEY`:

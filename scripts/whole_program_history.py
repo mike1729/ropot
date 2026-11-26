@@ -85,7 +85,7 @@ def _settled_physical(directory, stage, attempt, cells, campaign, pins, *, conti
                     for cell in cells]
         if plan['rounds'][family]['requests'] != expected:
             raise ValueError(f'Saved acquisition requests differ from their certified inputs: {directory}')
-    run._require_pins(manifest, pins if predecessor is None else predecessor)
+    run.require_settled_pins(manifest, pins if predecessor is None else predecessor)
 
     report, accepted = processor.process_round(directory, cells, expected_launch_sha256=launch_sha, reuse_only=True)
     report_dir = processor._processing_dir(directory, report.get('recovery', 0))

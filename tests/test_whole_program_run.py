@@ -376,6 +376,18 @@ class WholeProgramRunTests(unittest.TestCase):
             run._validate_continuation(stray / 'launch', fixtures.read(child / 'launch/launch.json'),
                                        fixtures.read(child / 'plan.json'))
 
+    def test_earlier_round_may_omit_only_later_predecessor_growth_pins(self):
+        base = '/runs/a/attacks/shard-04/repair'
+        manifest = dict(files={f'{base}/attempt.json': 'a' * 64})
+        grown = {f'{base}/continue-gemma-2/attempt.json': 'b' * 64,
+                 f'{base}/attempt-2/supplement-1/launch/launch.json': 'c' * 64}
+        run.require_settled_pins(manifest, {f'{base}/attempt.json': 'a' * 64, **grown})
+        with self.assertRaisesRegex(ValueError, 'predecessor pins'):
+            run._require_pins(manifest, grown)
+        for pins in ({f'{base}/attempt.json': 'd' * 64}, {f'{base}/continue-gemma/attempt.json': 'e' * 64}):
+            with self.subTest(pins=pins), self.assertRaisesRegex(ValueError, 'predecessor pins'):
+                run.require_settled_pins(manifest, pins)
+
 
 if __name__ == '__main__':
     unittest.main()

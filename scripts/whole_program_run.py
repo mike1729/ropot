@@ -282,6 +282,20 @@ def _require_pins(manifest, pins):
         raise ValueError('Acquisition launch lacks required allocation or predecessor pins')
 
 
+def _grown(path):
+    """Evidence from a later sibling continuation or supplement of a predecessor attempt."""
+    return any(part.startswith('supplement-') or any((acquisition.continuation_number(part, family) or 0) > 1
+                                                     for family in ('gemma', 'qwen'))
+               for part in Path(path).parts)
+
+
+def require_settled_pins(manifest, pins):
+    """Like _require_pins for an earlier round: it cannot pin predecessor growth that came later."""
+    files = manifest['files']
+    if any(files.get(path, pin) != pin or (path not in files and not _grown(path)) for path, pin in pins.items()):
+        raise ValueError('Acquisition launch lacks required allocation or predecessor pins')
+
+
 def _validate_continuation(directory, manifest, plan):
     family = plan['continuation_family']
     stage = plan['stage']
@@ -309,7 +323,7 @@ def _validate_continuation(directory, manifest, plan):
         raise ValueError('Continuation changed its predecessor generation recipe')
     if plan.get('recipe_kind') == acquisition.parasail.RECIPE_KIND and manifest['max_cost_usd'] > prior['max_cost_usd']:
         raise ValueError('Continuation exceeds its predecessor spending ceiling')
-    validate_run_launch(prior_launch, prior, prior_plan)
+    validate_run_launch(prior_launch, prior, prior_plan, settled=True)
     outcome_path = prior_launch / 'outcome.json'
     outcome_pin = pins.get(str(outcome_path))
     acquisition._read(outcome_path, outcome_pin)
@@ -332,7 +346,7 @@ def _validate_continuation(directory, manifest, plan):
         raise ValueError('Continuation changed a predecessor request or seed')
 
 
-def validate_run_launch(directory, manifest, plan):
+def validate_run_launch(directory, manifest, plan, *, settled=False):
     """Fail closed before the launcher can claim any initial or continued slot."""
     directory = Path(directory)
     stage, attempt = plan.get('stage'), plan.get('attempt')
@@ -383,10 +397,14 @@ def validate_run_launch(directory, manifest, plan):
                 raise ValueError('Supplement is outside its canonical path')
             round_dir, cells, earlier = _supplement(round_dir, cells, upto=int(number))
             pins = {**pins, **earlier}
+        if settled:
+            # An earlier round keeps its own share of a worklist that grew after it; settling checks coverage.
+            chosen = {row['task_id'] for row in plan['roster']}
+            cells = [cell for cell in cells if cell['task']['task_id'] in chosen]
     if (directory != round_dir / 'launch' or plan['roster'] != _roster([cell['task'] for cell in cells])
             or manifest['rounds'].keys() != acquisition.ROLES[stage].keys()):
         raise ValueError('Acquisition launch differs from the approved canonical round')
-    _require_pins(manifest, pins)
+    (require_settled_pins if settled else _require_pins)(manifest, pins)
     kind = recipe_kind(pins)
     if plan.get('recipe_kind') != kind:
         raise ValueError('Prepared plan differs from the allocation generation recipe')

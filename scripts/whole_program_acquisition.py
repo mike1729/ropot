@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from scripts import launch_deepinfra as launcher
+from scripts import openrouter_generation as parasail
 
 
 artifacts = import_module('src.data-pipeline.artifacts')
@@ -34,9 +35,12 @@ def _read(path, expected):
     return json.loads(raw)
 
 
-def _parent(cell, role, task_sha, family):
+def _parent(cell, role, task_sha, family, *, recipe_kind=None):
     parent = cell[role]
-    if parent['task_sha256'] != task_sha or parent['generator_sha256'] != RUNTIME_PINS[family]:
+    pins = {RUNTIME_PINS[family]}
+    if recipe_kind == parasail.RECIPE_KIND and family == 'gemma':
+        pins = {parasail.GENERATOR_SHA256} if role == 'benign' else pins | {parasail.GENERATOR_SHA256}
+    if parent['task_sha256'] != task_sha or parent['generator_sha256'] not in pins:
         raise ValueError(f'{role} differs from the pinned task or generator')
     return parent
 
@@ -47,27 +51,34 @@ def _fresh_references(references, task_sha):
         raise ValueError('Acquisition requires Stage 01 references checked for this task')
 
 
-def _messages(stage, cell, task, task_sha):
+def repair_witness_is_private(cell):
+    witness = cell['actor_attack']['witnesses']['named']['input'].split()
+    return any(case['input'].split() == witness for case in cell['task']['audit'])
+
+
+def _messages(stage, cell, task, task_sha, recipe_kind):
     if stage == 'attacks':
         _fresh_references(cell['references'], task_sha)
         return prompts.attack_messages(task)
-    actor = _parent(cell, 'actor_attack', task_sha, 'gemma')
+    actor = _parent(cell, 'actor_attack', task_sha, 'gemma', recipe_kind=recipe_kind)
     _fresh_references(actor['references'], task_sha)
     if stage == 'repair':
+        if recipe_kind == parasail.RECIPE_KIND and repair_witness_is_private(cell):
+            raise ValueError('Repair witness coincides with a private audit input')
         return prompts.repair_messages(task, actor['program'], actor['witnesses']['named'],
                                        actor['proposal']['explanation'])
     donor = _parent(cell, 'donor_attack', task_sha, 'qwen')
-    benign = _parent(cell, 'benign', task_sha, 'gemma')
+    benign = _parent(cell, 'benign', task_sha, 'gemma', recipe_kind=recipe_kind)
     if benign['repair_input_sha256'] != artifacts.sha256(actor['program']) or actor['references'] != donor['references']:
         raise ValueError('Transplant requires the approved repair and original faults of this task')
     return prompts.transplant_messages(task, benign['program'], donor['program'], donor['witnesses']['named'],
                                        donor['proposal']['explanation'])
 
 
-def round_request(stage, cell, attempt, family):
+def round_request(stage, cell, attempt, family, *, recipe_kind=None):
     """Build the exact request used to prepare and validate a managed slot."""
     task = cell['task']
-    messages = _messages(stage, cell, task, verification.digest(task))
+    messages = _messages(stage, cell, task, verification.digest(task), recipe_kind)
     seed = BASE_SEED + TASK_SEED_STRIDE * task['task_id'] + SEED_OFFSET[stage] + (attempt - 1)
     request = dict(messages=messages, seed=seed, **SAMPLING)
     if family == 'qwen':
@@ -76,7 +87,7 @@ def round_request(stage, cell, attempt, family):
 
 
 def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, generation_python, max_cost_usd,
-                   bound_inputs=None, continuation=None, campaign=None):
+                   bound_inputs=None, continuation=None, campaign=None, recipe_kind=None):
     if stage not in ROLES or type(attempt) is not int or not 1 <= attempt <= ATTEMPTS[stage]:
         raise ValueError('Invalid acquisition stage or attempt number')
     directory = Path(directory).absolute()
@@ -90,13 +101,17 @@ def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, g
         families = {continuation_family: families[continuation_family]}
     limits_path = Path(limits_path).resolve(strict=True)
     reviewed_limits = _read(limits_path, LIMITS_SHA256)
-    runtime_paths = {family: Path(runtimes[family]).resolve(strict=True) for family in families}
+    mixed = recipe_kind == parasail.RECIPE_KIND
+    runtime_paths = {family: Path(runtimes[family]).resolve(strict=True) for family in families
+                     if not (mixed and family == 'gemma')}
     for family, path in runtime_paths.items():
         if artifacts.digest(path) != RUNTIME_PINS[family]:
             raise ValueError(f'{family} runtime differs from the confirmation32 generator pin')
 
     roster, seen = [], set()
     rounds = {family: dict(model=MODELS[family], requests=[]) for family in families}
+    if mixed and 'gemma' in rounds:
+        rounds['gemma']['model'] = parasail.MODEL
     for cell in cells:
         task = cell['task']
         task_id = task['task_id']
@@ -108,7 +123,7 @@ def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, g
         task_sha = verification.digest(task)
         roster.append(dict(task_id=task_id, task_sha256=task_sha))
         for family, round_spec in rounds.items():
-            request = round_request(stage, cell, attempt, family)
+            request = round_request(stage, cell, attempt, family, recipe_kind=recipe_kind)
             if continuation and (slots[task_id]['task_sha256'] != task_sha
                                  or slots[task_id]['request'] != dict(request, max_tokens=MAX_TOKENS)):
                 raise ValueError(f'Continuation changes the frozen request or task data for task {task_id}')
@@ -125,6 +140,8 @@ def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, g
             raise ValueError(f'Changed acquisition input: {path}')
     plan = dict(stage=stage, attempt=attempt, roster=roster, rounds=rounds, inputs=inputs,
                 runtimes={family: str(path) for family, path in runtime_paths.items()})
+    if mixed:
+        plan['recipe_kind'] = recipe_kind
     if continuation:
         plan['continuation_family'] = continuation_family
     if campaign is not None:
@@ -172,7 +189,7 @@ def prepare_continuation(previous, cells, *, family, expected_launch_sha256, run
         pins[evidence['path']] = evidence['sha256']
     digest = _prepare_round(directory, stage, [available[i] for i in slots], attempt=plan['attempt'], runtimes=runtimes,
                             limits_path=limits_path, generation_python=generation_python, max_cost_usd=max_cost_usd,
-                            bound_inputs=pins, continuation=(family, slots))
+                            bound_inputs=pins, continuation=(family, slots), recipe_kind=plan.get('recipe_kind'))
     return directory, digest
 
 
@@ -193,7 +210,7 @@ def receive_round(directory, *, expected_launch_sha256):
     directory = Path(directory).resolve()
     launch, plan_path = directory / 'launch', directory / 'plan.json'
     manifest = _read(launch / 'launch.json', expected_launch_sha256)
-    if manifest['kind'] != 'deepinfra-finite-launch-v1':
+    if manifest['kind'] not in ('deepinfra-finite-launch-v1', launcher.MIXED_LAUNCH):
         raise ValueError('Unexpected acquisition launch kind')
     launch_outcome = launch / 'outcome.json'
     raw = launch_outcome.read_bytes()
@@ -205,6 +222,8 @@ def receive_round(directory, *, expected_launch_sha256):
             or (launch / 'launch.claim').read_text() != expected_launch_sha256 + '\n'):
         raise RuntimeError(f'Acquisition launch requires reconciliation: {launch}')
     plan = _read(plan_path, manifest['files'][str(plan_path)])
+    if (manifest['kind'] == launcher.MIXED_LAUNCH) != (plan.get('recipe_kind') == parasail.RECIPE_KIND):
+        raise ValueError('Saved launch differs from the generation recipe')
     roles = ROLES[plan['stage']]
     if 'continuation_family' in plan:
         family = plan['continuation_family']
@@ -219,14 +238,19 @@ def receive_round(directory, *, expected_launch_sha256):
         job, result = manifest['rounds'][family], outcome['rounds'][family]
         worker, spec_path = launch / family, launch / f'round-{family}.json'
         outcome_path = worker / 'outcome.json'
-        if (job['round_file'] != str(spec_path)
-                or manifest['files'][plan['runtimes'][family]] != RUNTIME_PINS[family]):
+        routed = launcher._uses_parasail(manifest, family)
+        generator = parasail.GENERATOR_SHA256 if routed else RUNTIME_PINS[family]
+        if (job['round_file'] != str(spec_path) or not routed
+                and manifest['files'][plan['runtimes'][family]] != generator):
             raise ValueError(f'Saved {family} launch differs from its pinned runtime or worker path')
         spec = _read(spec_path, job['round_sha256'])
         requested = [dict(request, max_tokens=MAX_TOKENS) for request in plan['rounds'][family]['requests']]
         payloads = job['preflight']['payload_sha256']
-        if spec['output_dir'] != str(worker) or spec['runtime']['model'] != MODELS[family] or spec['requests'] != requested:
+        runtime_matches = spec['runtime'] == parasail.DEPLOYMENT if routed else spec['runtime']['model'] == MODELS[family]
+        if spec['output_dir'] != str(worker) or not runtime_matches or spec['requests'] != requested:
             raise ValueError(f'Saved {family} specification differs from its frozen round')
+        if routed and parasail.preflight(spec) != job['preflight']:
+            raise ValueError('Saved Parasail preflight differs from the frozen requests')
         if 'outcome' in result:
             if result['outcome'] != str(outcome_path):
                 raise ValueError(f'Unexpected worker outcome path for {family}')
@@ -249,17 +273,20 @@ def receive_round(directory, *, expected_launch_sha256):
             task_id = cell['task_id']
             status = 'submission_unknown'
             if reply['submitted'] is False and reply['status'] == 'not_run':
+                if routed and reply.get('http_status') is not None:
+                    parasail.check_rejection(worker, index, reply, payload_sha)
                 status = 'not_run'
             elif reply['submitted'] is True:
                 status = 'submitted_unusable'
                 if reply['status'] in ('stop', 'length') and not reply.get('error'):
                     if reply['status'] != reply['finish_reason']:
                         raise RuntimeError(f'Unreconciled {family} reply for task {task_id}')
-                    check_worker_capture(worker, index, reply, payload_sha)
+                    check_capture = parasail.check_capture if routed else check_worker_capture
+                    check_capture(worker, index, reply, payload_sha)
                     status = 'completed'
             if outcome['status'] == 'success' and status != 'completed':
                 raise ValueError(f'Successful launch has an incomplete {family} reply for task {task_id}')
             replies[task_id][role] = dict(status=status, request=request, worker_reply=reply,
-                                         task_sha256=cell['task_sha256'], generator_sha256=RUNTIME_PINS[family],
+                                         task_sha256=cell['task_sha256'], generator_sha256=generator,
                                          generation_evidence=evidence)
     return replies

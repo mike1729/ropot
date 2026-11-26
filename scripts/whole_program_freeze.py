@@ -14,12 +14,14 @@ from scripts import whole_program_run as run
 artifacts = acquisition.artifacts
 
 
-def spending(shards):
+def spending(shards, *, use_parasail=False):
     runtimes = {family: acquisition._read(path, acquisition.RUNTIME_PINS[family])
-                for family, path in generation.RUNTIMES.items()}
+                for family, path in generation.RUNTIMES.items() if family != 'gemma' or not use_parasail}
     acquisition._read(generation.LIMITS_PATH, acquisition.LIMITS_SHA256)
 
     def reserve(count, family):
+        if family == 'gemma' and use_parasail:
+            return generation.parasail.reserve_cost_usd(count)
         return acquisition.launcher.runtime_api.reserve_cost_usd(
             runtimes[family], count, count * acquisition.MAX_TOKENS)
 

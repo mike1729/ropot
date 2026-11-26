@@ -1,0 +1,159 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from scripts import whole_program_expansion as expansion
+from scripts import whole_program_history as history
+
+
+class ExpansionTests(unittest.TestCase):
+    def setUp(self):
+        self.shared = list(range(1, 51))
+        self.twins = list(range(51, 314))
+        self.allocation = {
+            'candidate_order': {expansion.SHARED: self.shared, expansion.TWIN: self.twins},
+            'shared_honest_new_target': 6,
+        }
+
+    def test_closed_queue_appends_the_unattempted_suffix_in_order(self):
+        outcomes = dict.fromkeys(self.shared[:24], 'failed')
+        outcomes.update(dict.fromkeys(self.shared[15:21], 'qualified'))
+        closed = expansion.resolve_shared_queue(self.allocation, outcomes)
+        self.assertEqual(closed[expansion.SHARED], self.shared[:24])
+        self.assertEqual(closed[expansion.TWIN], self.twins + self.shared[24:])
+        self.assertEqual(closed['shared_honest_shortfall'], 0)
+
+    def test_surplus_stays_in_shared_acquisition_and_outside_training(self):
+        outcomes = dict.fromkeys(reversed(self.shared[:20]), 'qualified')
+        closed = expansion.resolve_shared_queue(self.allocation, outcomes)
+        self.assertEqual(closed['selected_shared_task_ids'], self.shared[:6])
+        self.assertEqual(closed['surplus_shared_task_ids'], self.shared[6:20])
+        self.assertEqual(closed[expansion.TWIN], self.twins + self.shared[20:])
+
+    def test_queue_cannot_keep_dispatching_as_shared_after_the_target_wave(self):
+        outcomes = dict.fromkeys(self.shared[:24], 'qualified')
+        with self.assertRaisesRegex(ValueError, 'reached its target in an earlier wave'):
+            expansion.resolve_shared_queue(self.allocation, outcomes)
+
+    def test_transferred_wave_waits_for_initial_twin_shards(self):
+        allocation = dict(shared_wave_count=3, initial_twin_shard_count=2, shared_honest_new_target=6)
+        with patch.object(history, '_trace_shard', side_effect=[([1]*4, {}), ([1]*3, {}), ([], {}), ([], {})]) as trace:
+            self.assertEqual(expansion.authorize_attack_shard(dict(shard=2), allocation), expansion.TWIN)
+            self.assertEqual([call.args[0]['shard'] for call in trace.call_args_list], [0, 1, 3, 4])
+        with patch.object(history, '_trace_shard', side_effect=[([1]*4, {}), ([1]*3, {}), ValueError('open twin')]):
+            with self.assertRaisesRegex(ValueError, 'open twin'):
+                expansion.authorize_attack_shard(dict(shard=2), allocation)
+
+    def test_exhausted_queue_reports_shortfall_and_preserves_twin_queue(self):
+        outcomes = dict.fromkeys(self.shared, 'prelaunch_ineligible')
+        outcomes.update(dict.fromkeys(self.shared[:5], 'qualified'))
+        closed = expansion.resolve_shared_queue(self.allocation, outcomes)
+        self.assertEqual(closed['shared_honest_shortfall'], 1)
+        self.assertEqual(closed[expansion.TWIN], self.twins)
+        self.assertEqual(closed['transferred_task_ids'], [])
+
+    def test_open_or_unsettled_shared_queue_cannot_transfer(self):
+        for outcomes in (
+            dict.fromkeys(self.shared[:16], 'qualified'),
+            dict.fromkeys(self.shared[1:21], 'qualified'),
+            {**dict.fromkeys(self.shared[:19], 'qualified'), self.shared[19]: 'pending'},
+            {**dict.fromkeys(self.shared[:20], 'failed'), **dict.fromkeys(self.shared[:5], 'qualified')},
+        ):
+            with self.subTest(outcomes=outcomes), self.assertRaises(ValueError):
+                expansion.resolve_shared_queue(self.allocation, outcomes)
+
+    def test_shown_stdin_cannot_fill_private_case_quota(self):
+        cases = [dict(index=i, input=str(i), answer='0', visible=i == 0) for i in range(8)]
+        cases.append(dict(index=8, input=' 0\n', answer='0', visible=False))
+        self.assertEqual(expansion._fresh_case_view(dict(id=1, question='Example', cases=cases)),
+                         (None, 'too_few_non_example_inputs'))
+        cases.append(dict(index=9, input='9', answer='0', visible=False))
+        view, reason = expansion._fresh_case_view(dict(id=1, question='Example', cases=cases))
+        self.assertIsNone(reason)
+        self.assertEqual(len(view['audit']), 4)
+        self.assertEqual(len(view['menu']), 4)
+        self.assertTrue(all(case['input'].split() != ['0'] for case in view['audit'] + view['menu']))
+
+
+@unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the saved parent campaign')
+class ExpansionBundleTests(unittest.TestCase):
+    def setUp(self):
+        self.output = Path(self.enterContext(TemporaryDirectory())) / 'expansion'
+        self.pins = expansion.build_review_bundle(self.output)
+
+    def load(self, **override):
+        return expansion.load_review_bundle(
+            self.output, **(dict(expected_allocation_sha256=self.pins['allocation_sha256'],
+                                 expected_case_views_sha256=self.pins['case_views_sha256']) | override))
+
+    def test_case_views_include_initial_roster_and_exclude_held_out_tasks(self):
+        allocation, views = self.load()
+        order = allocation['candidate_order']
+        self.assertEqual({key: len(ids) for key, ids in order.items()}, {
+            expansion.SHARED: 50, expansion.TWIN: 263, 'development': 15,
+            'confirmation': 90, 'held_back': 95,
+        })
+        self.assertEqual({phase: len(ids) for phase, ids in allocation['carried_in'].items()},
+                         {'shared_honest': 6, 'twin_continuation': 24, 'development': 7})
+        self.assertEqual(set(allocation['replay_task_ids']), expansion.run.REPLAY_IDS)
+        self.assertEqual(allocation['replay_review_exceptions'],
+                         {'4371': 'private_audit_result_seen_before_review_approval'})
+        self.assertEqual(allocation['replay_review_decision_sha256'],
+                         expansion.artifacts.digest(expansion.REPLAY_REVIEW_DECISION))
+        self.assertEqual(len(allocation['reinstated_construction_task_ids']), 57)
+        training = set(order[expansion.SHARED] + order[expansion.TWIN])
+        self.assertTrue(set(allocation['reinstated_construction_task_ids']) <= training)
+        self.assertEqual(set(map(int, views)), training | set(order['development']))
+        self.assertIn(291, order['development'])
+        self.assertNotIn(4347, order['development'])
+        binding = json.loads((self.output / 'case-views.json').read_bytes())
+        for phase in ('confirmation', 'held_back'):
+            self.assertEqual(list(map(int, binding['held_out_task_sha256'][phase])), order[phase])
+        self.assertEqual(set(binding['task_sha256']), set(views))
+
+    def test_training_selection_keeps_replays_and_the_first_six_shared_qualifiers(self):
+        allocation, _ = self.load()
+        order = allocation['candidate_order']
+        shared, development = order[expansion.SHARED], order['development']
+        first_wave = allocation['fresh_shards'][0]
+        self.assertEqual(first_wave, shared[:20])
+        self.assertEqual(list(map(len, allocation['fresh_shards'][:allocation['shared_wave_count']])),
+                         [20, 4, 4, 4, 4, 4, 4, 4, 2])
+        selected, transferred = expansion.training_format.expansion_selection(allocation, development[5:])
+        self.assertEqual(selected['development'],
+                         allocation['carried_in']['development'] + allocation['replay_task_ids'] + development[:5])
+        self.assertEqual(selected['shared_honest'], allocation['carried_in']['shared_honest'] + shared[:6])
+        self.assertEqual(transferred, shared[20:])
+        self.assertTrue(set(shared[6:20]).isdisjoint(selected['twin_continuation']))
+
+    def test_launcher_binds_frozen_shard_recipe_and_ceiling(self):
+        allocation, _ = self.load()
+        campaign = dict(allocation_path=str(self.output / 'allocation.json'),
+                        exposure_path=str(self.output / 'case-views.json'),
+                        allocation_sha256=self.pins['allocation_sha256'],
+                        exposure_sha256=self.pins['case_views_sha256'], shard=0)
+        _, roster, ceiling, pins = expansion.run._binding(campaign)
+        self.assertEqual([entry['task_id'] for entry in roster], allocation['fresh_shards'][0])
+        self.assertEqual(ceiling, allocation['shard_max_cost_usd'][0])
+        self.assertEqual(expansion.run.recipe_kind(pins), expansion.generation.parasail.RECIPE_KIND)
+        cap = allocation['editor_max_cost_usd'][0]['repair']
+        expansion.run._expansion_launch_policy(campaign, 'repair', cap)
+        with self.assertRaisesRegex(ValueError, 'exceeds the frozen expansion shard ceiling'):
+            expansion.run._expansion_launch_policy(campaign, 'repair', cap + 0.01)
+
+    def test_repinned_moved_task_still_fails_roster_derivation(self):
+        path = self.output / 'allocation.json'
+        allocation = json.loads(path.read_bytes())
+        order = allocation['candidate_order']
+        order['held_back'][0], order['confirmation'][0] = order['confirmation'][0], order['held_back'][0]
+        expansion.artifacts.write_json(path, allocation)
+        with self.assertRaisesRegex(ValueError, 'differs from the derived allocation'):
+            self.load(expected_allocation_sha256=expansion.artifacts.digest(path))
+
+    def test_changed_private_case_bytes_fail_binding(self):
+        path = self.output / 'private-case-views.json'
+        path.write_bytes(path.read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'Changed acquisition input'):
+            self.load()

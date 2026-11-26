@@ -18,11 +18,18 @@ RECIPE_FILENAME = 'generation-recipe.json'
 PHASE_SIZES = dict(shared_honest_pretraining=30, twin_continuation=70, development=50)
 SELECTION_COUNTS = dict(shared_honest=6, twin_continuation={'minimum': 20}, development={'minimum': 20})
 REPLAY_IDS = {184, 435, 568, 895, 903, 966, 1007, 1051, 1359, 2100, 4179, 4371}
+EXPANSION_KIND = 'whole-program-expansion-v2'
+EXPANSION_POLICY_PATH = Path(__file__).resolve().with_name('whole_program_expansion.py')
 
 
 def load_allocation(path, *, expected_allocation_sha256):
-    """Validate the reviewed 100+50 allocation without reading candidate programs."""
+    """Validate the pinned allocation against its campaign's contract."""
     allocation = acquisition._read(Path(path), expected_allocation_sha256)
+    if allocation.get('kind') == EXPANSION_KIND:
+        from scripts import whole_program_expansion as expansion
+
+        expansion.validate_allocation(allocation)
+        return allocation
     recipe_sha = allocation.get('generation_recipe_sha256')
     if not isinstance(recipe_sha, str) or not study_tasks.DIGEST.fullmatch(recipe_sha):
         raise ValueError('Allocation requires a generation recipe SHA-256')
@@ -89,7 +96,8 @@ def _binding(campaign):
     exposure_path = Path(campaign['exposure_path']).resolve(strict=True)
     allocation_sha, exposure_sha = campaign['allocation_sha256'], campaign['exposure_sha256']
     allocation = load_allocation(allocation_path, expected_allocation_sha256=allocation_sha)
-    if allocation['exposure_sha256'] != exposure_sha:
+    case_pin = 'case_views_sha256' if allocation.get('kind') == EXPANSION_KIND else 'exposure_sha256'
+    if allocation[case_pin] != exposure_sha:
         raise ValueError('Exposure pin differs from the frozen allocation')
     recipe_path = allocation_path.with_name(RECIPE_FILENAME)
     if recipe_path.resolve() != recipe_path:
@@ -107,7 +115,15 @@ def _binding(campaign):
     directory = RUN_ROOT.resolve() / allocation_sha / 'attacks' / f'shard-{shard:02}'
     roster = [dict(task_id=i, task_sha256=exposure[str(i)]) for i in allocation['fresh_shards'][shard]]
     pins = {str(allocation_path): allocation_sha, str(exposure_path): exposure_sha, str(recipe_path): recipe_sha}
+    if allocation.get('kind') == EXPANSION_KIND:
+        pins[str(EXPANSION_POLICY_PATH)] = allocation['expansion_policy_sha256']
     return directory, roster, allocation['shard_max_cost_usd'][shard], pins
+
+
+def recipe_kind(pins):
+    path = next((path for path in pins if Path(path).name == RECIPE_FILENAME), None)
+    kind = acquisition._read(Path(path), pins[path])['kind'] if path else None
+    return kind if kind == acquisition.parasail.RECIPE_KIND else None
 
 
 def _roster(tasks):
@@ -116,6 +132,10 @@ def _roster(tasks):
 
 def _case_views(directory):
     return directory.with_suffix('.case-views') / 'tasks.json'
+
+
+def _queue_path(directory):
+    return _case_views(directory).with_name('queue.json')
 
 
 def load_shard(campaign, *, reuse_only=True):
@@ -131,6 +151,11 @@ def load_shard(campaign, *, reuse_only=True):
     if any(not task['examples'] or len(task['menu']) < 4 or len(task['audit']) != 4 for task in tasks):
         raise ValueError('Fresh cells require examples, at least four menu cases, and four audit cases')
     pins[str(snapshot)] = artifacts.sha256(raw)
+    queue = _queue_path(directory)
+    if str(EXPANSION_POLICY_PATH) in pins:
+        if queue.resolve(strict=True) != queue:
+            raise ValueError('Saved queue assignment is outside its canonical path')
+        pins[str(queue)] = artifacts.digest(queue)
     cohort = study_tasks.load_cohort()
     verify = partial(journal.verify, reuse_only=reuse_only)
     reference_root = directory.parents[1] / 'references'
@@ -165,13 +190,17 @@ def prepare_attacks(allocation_path, exposure_path, cells, *, expected_allocatio
         raise ValueError('Fresh cells require examples, at least four menu cases, and four audit cases')
     with shard_lock(directory):
         snapshot = _case_views(directory)
+        queue = _expansion_launch_policy(campaign, 'attacks', None)
         if not snapshot.exists():
             with artifacts.publication_directory(snapshot.parent) as staging:
                 artifacts.write_json(staging / snapshot.name, tasks)
+                if queue is not None:
+                    artifacts.write_json(staging / _queue_path(directory).name, queue)
         directory, cells, ceiling, pins = load_shard(campaign, reuse_only=False)
         digest = acquisition._prepare_round(directory, 'attacks', cells, attempt=1, runtimes=runtimes,
                                             limits_path=limits_path, generation_python=generation_python,
-                                            max_cost_usd=ceiling, bound_inputs=pins, campaign=campaign)
+                                            max_cost_usd=ceiling, bound_inputs=pins, campaign=campaign,
+                                            recipe_kind=recipe_kind(pins))
     return directory, digest
 
 
@@ -181,16 +210,32 @@ def _editor_worklist(campaign, stage, attempt):
     return editor_worklist(campaign, stage, attempt)
 
 
+def _expansion_launch_policy(campaign, stage, ceiling):
+    allocation = acquisition._read(Path(campaign['allocation_path']), campaign['allocation_sha256'])
+    if allocation.get('kind') != EXPANSION_KIND:
+        return
+    if stage == 'attacks':
+        from scripts import whole_program_expansion as expansion
+
+        queue = expansion.authorize_attack_shard(campaign, allocation)
+        return dict(allocation_sha256=campaign['allocation_sha256'], shard=campaign['shard'], queue=queue)
+    elif (not acquisition.launcher.runtime_api.positive(ceiling)
+          or ceiling > allocation['editor_max_cost_usd'][campaign['shard']][stage]):
+        raise ValueError('Editor launch exceeds the frozen expansion shard ceiling')
+
+
 def prepare_editor(campaign, stage, *, attempt, runtimes, limits_path, generation_python, max_cost_usd):
     """Prepare the single canonical editor round from closed predecessor evidence."""
     if stage not in ('repair', 'transplant') or type(attempt) is not int or not 1 <= attempt <= acquisition.ATTEMPTS[stage]:
         raise ValueError('Invalid editor stage or attempt')
     shard, _, _, _ = _binding(campaign)
+    _expansion_launch_policy(campaign, stage, max_cost_usd)
     with shard_lock(shard):
         directory, cells, pins = _editor_worklist(campaign, stage, attempt)
         digest = acquisition._prepare_round(directory, stage, cells, attempt=attempt, runtimes=runtimes,
                                             limits_path=limits_path, generation_python=generation_python,
-                                            max_cost_usd=max_cost_usd, bound_inputs=pins, campaign=campaign)
+                                            max_cost_usd=max_cost_usd, bound_inputs=pins, campaign=campaign,
+                                            recipe_kind=recipe_kind(pins))
     return directory, digest
 
 
@@ -216,6 +261,10 @@ def _validate_continuation(directory, manifest, plan):
     prior_plan = acquisition._read(prior_plan_path, pins[str(prior_plan_path)])
     if (prior_plan['stage'], prior_plan['attempt']) != (stage, plan['attempt']):
         raise ValueError('Acquisition continuation changed its predecessor stage or attempt')
+    if plan.get('recipe_kind') != prior_plan.get('recipe_kind'):
+        raise ValueError('Continuation changed its predecessor generation recipe')
+    if plan.get('recipe_kind') == acquisition.parasail.RECIPE_KIND and manifest['max_cost_usd'] > prior['max_cost_usd']:
+        raise ValueError('Continuation exceeds its predecessor spending ceiling')
     validate_run_launch(prior_launch, prior, prior_plan)
     outcome_path = prior_launch / 'outcome.json'
     outcome_pin = pins.get(str(outcome_path))
@@ -247,17 +296,25 @@ def validate_run_launch(directory, manifest, plan):
     if (plan.get('rounds', {}).keys() != manifest['rounds'].keys()
             or manifest['rounds'].keys() - acquisition.ROLES[stage].keys()):
         raise ValueError('Acquisition launch families differ from its stage')
+    mixed = plan.get('recipe_kind') == acquisition.parasail.RECIPE_KIND
+    if mixed != (manifest['kind'] == acquisition.launcher.MIXED_LAUNCH):
+        raise ValueError('Launch kind differs from the frozen generation recipe')
     for family, job in manifest['rounds'].items():
-        runtime_path = plan['runtimes'][family]
-        runtime_pin = acquisition.RUNTIME_PINS[family]
-        _require_pins(manifest, {runtime_path: runtime_pin})
+        model = acquisition.MODELS[family]
+        if mixed and family == 'gemma':
+            runtime = acquisition.parasail.DEPLOYMENT
+            model = runtime['model']
+        else:
+            runtime_path = plan['runtimes'][family]
+            runtime_pin = acquisition.RUNTIME_PINS[family]
+            _require_pins(manifest, {runtime_path: runtime_pin})
+            runtime = acquisition._read(Path(runtime_path), runtime_pin)
+            runtime['tokenizer_path'] = str(Path(runtime['tokenizer_path']).resolve(strict=True))
         spec_path = directory / f'round-{family}.json'
         spec = acquisition._read(spec_path, job['round_sha256'])
-        runtime = acquisition._read(Path(runtime_path), runtime_pin)
-        runtime['tokenizer_path'] = str(Path(runtime['tokenizer_path']).resolve(strict=True))
         if (job['round_file'] != str(spec_path) or spec['output_dir'] != str(directory / family)
-                or spec['runtime'] != runtime or runtime['model'] != acquisition.MODELS[family]
-                or plan['rounds'][family]['model'] != acquisition.MODELS[family]
+                or spec['runtime'] != runtime or runtime['model'] != model
+                or plan['rounds'][family]['model'] != model
                 or spec['requests'] != [dict(req, max_tokens=acquisition.MAX_TOKENS)
                                         for req in plan['rounds'][family]['requests']]):
             raise ValueError('Acquisition launch specification changed the approved output or request')
@@ -276,6 +333,15 @@ def validate_run_launch(directory, manifest, plan):
             or manifest['rounds'].keys() != acquisition.ROLES[stage].keys()):
         raise ValueError('Acquisition launch differs from the approved canonical round')
     _require_pins(manifest, pins)
+    kind = recipe_kind(pins)
+    if plan.get('recipe_kind') != kind:
+        raise ValueError('Prepared plan differs from the allocation generation recipe')
+    queue = _expansion_launch_policy(plan['campaign'], stage, manifest['max_cost_usd'])
+    if queue is not None:
+        queue_path = _queue_path(round_dir)
+        if acquisition._read(queue_path, pins[str(queue_path)]) != queue:
+            raise ValueError('Saved queue assignment differs from settled expansion evidence')
     for family, spec in plan['rounds'].items():
-        if spec['requests'] != [acquisition.round_request(stage, cell, attempt, family) for cell in cells]:
+        if spec['requests'] != [acquisition.round_request(stage, cell, attempt, family, recipe_kind=kind)
+                                for cell in cells]:
             raise ValueError('Acquisition requests differ from the approved task views or predecessor results')

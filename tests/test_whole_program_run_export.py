@@ -9,7 +9,11 @@ from unittest.mock import patch
 
 from scripts import whole_program_recipe
 from scripts import whole_program_run_export as run_export
+from scripts import whole_program_expansion as expansion
 from tests.test_monitor_training_prepare import task_fixture
+
+
+load_allocation = expansion.run.load_allocation
 
 
 class WholeProgramRunExportTests(unittest.TestCase):
@@ -120,6 +124,86 @@ class WholeProgramRunExportTests(unittest.TestCase):
                 self.publish()
             self.assertFalse(self.output.exists())
         self.qualified_replay.assert_not_called()
+
+    def test_v2_recipe_authorizes_fresh_parasail_with_pinned_deepinfra_replays(self):
+        parasail = whole_program_recipe.parasail.GENERATOR_SHA256
+        run_export.artifacts.write_json(self.recipe, whole_program_recipe.recipe(use_parasail=True))
+        self.recipe_pin = run_export.artifacts.digest(self.recipe)
+        self.approved['generation_recipe_sha256'] = self.recipe_pin
+        self.save_allocation()
+        fresh = [self.task(task.task_id, actor=parasail) for task in self.fresh]
+        fresh[0] = self.task(fresh[0].task_id, actor=self.generator_pins['actor'], repair=parasail)
+        self.derive_run.return_value = fresh, self.failures
+        digest = self.publish()
+        run_export.prepare.prepare(self.output, self.root / 'prepared', expected_export_sha256=digest,
+                                   expected_allocation_sha256=self.allocation_pin)
+        manifest = json.loads((self.output / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['generators']['actor'], [self.generator_pins['actor'], parasail])
+        for task in self.replayed:
+            self.assertEqual((self.output / 'tasks' / f'{task.task_id}.json').read_bytes(), task.payload)
+
+    @unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the pinned parent export')
+    def test_expansion_handoff_keeps_parent_bytes_and_applies_settled_assignments(self):
+        self.load_allocation.side_effect = load_allocation
+        draft = expansion._draft()
+        self.approved, binding, _, recipe = draft
+        self.enterContext(patch.object(expansion, '_draft', return_value=draft))
+        run_export.artifacts.write_json(self.recipe, recipe)
+        self.recipe_pin = self.approved['generation_recipe_sha256']
+        self.exposure_pin = self.approved['case_views_sha256']
+        run_export.artifacts.write_json(self.exposure, binding)
+        run_export.artifacts.write_json(self.allocation, self.approved)
+        self.allocation_pin = run_export.artifacts.digest(self.allocation)
+        self.generator_pins = self.approved['carried_generators']
+        order = self.approved['candidate_order']
+        twins, development = order[expansion.TWIN], order['development']
+        first, second, third = self.approved['fresh_shards'][:3]
+        drafted_shared = first[:5] + second[:7 - len(first[:5])]
+        success = drafted_shared + third[:1] + twins[:1] + development[:1]
+        actor = recipe['deployments']['gemma']['runtime_sha256']
+        self.assertNotIn(actor, self.generator_pins['actor'])
+        self.derive_run.return_value = [self.task(task_id, actor=actor) for task_id in success], {
+            task_id: dict(status='attack_rejected', reason='Fixture failure')
+            for roster in self.approved['fresh_shards'] for task_id in roster if task_id not in success}
+        run_root = self.root / 'runs'
+        queue_files = []
+        for shard, _ in enumerate(self.approved['fresh_shards']):
+            queue = expansion.SHARED if shard < 2 else expansion.TWIN
+            if shard == len(self.approved['fresh_shards']) - 1:
+                queue = 'development'
+            directory = run_root / self.allocation_pin / 'attacks' / f'shard-{shard:02}'
+            marker = expansion.run._queue_path(directory)
+            marker.parent.mkdir(parents=True)
+            run_export.artifacts.write_json(marker, dict(allocation_sha256=self.allocation_pin, shard=shard, queue=queue))
+            queue_files.append(marker)
+        with patch.object(expansion.run, 'RUN_ROOT', run_root):
+            pin = self.publish()
+        prepared = self.root / 'prepared'
+        prepared_pin = run_export.prepare.prepare(self.output, prepared, expected_export_sha256=pin,
+                                                   expected_allocation_sha256=self.allocation_pin)
+        record = run_export.prepare.read_prepared(prepared, expected_prepared_sha256=prepared_pin)
+        carried = self.approved['carried_in']
+        self.assertEqual(record['groups'], dict(shared_honest=carried['shared_honest'] + drafted_shared[:6],
+                                               twin_continuation=carried['twin_continuation'] + twins[:1] + third[:1],
+                                               development=carried['development'] + self.approved['replay_task_ids']
+                                               + development[:1]))
+        self.assertEqual(record['development_minimum'], 19)
+        rows = run_export.prepare.load_prepared(prepared, self.output, ['shared_honest', 'development'],
+                                                expected_prepared_sha256=prepared_pin)
+        self.assertEqual([len(rows[group]) for group in ('shared_honest', 'development')], [36, 60])
+        manifest = json.loads((self.output / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['generators']['actor'], [*self.generator_pins['actor'], actor])
+        parent = json.loads(expansion.PARENT_EXPORT.read_bytes())
+        for entries in parent['groups'].values():
+            for entry in entries:
+                self.assertEqual((self.output / entry['path']).read_bytes(),
+                                 (expansion.PARENT_EXPORT.parent / entry['path']).read_bytes())
+        self.output = self.root / 'bad-queue-export'
+        marker = json.loads(queue_files[2].read_bytes())
+        run_export.artifacts.write_json(queue_files[2], dict(marker, queue=expansion.SHARED))
+        with patch.object(expansion.run, 'RUN_ROOT', run_root), self.assertRaisesRegex(ValueError, 'recorded assignment'):
+            self.publish()
+        self.assertFalse(self.output.exists())
 
     def test_preserves_technical_failures_from_canonical_history(self):
         evidence = dict(path=str(self.root / 'attempt.json'), sha256='d' * 64)

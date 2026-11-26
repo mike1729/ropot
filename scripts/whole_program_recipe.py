@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from scripts import whole_program_acquisition as acquisition
+from scripts import openrouter_generation as parasail
 from scripts import whole_program_review as review
 
 
@@ -16,8 +17,8 @@ qualification = import_module('src.data-pipeline.whole_program_qualification')
 artifacts = acquisition.artifacts
 
 
-def recipe():
-    return dict(
+def recipe(*, use_parasail=False):
+    value = dict(
         kind='whole-program-generation-recipe-v1',
         deployments={family: dict(model=model, runtime_sha256=acquisition.RUNTIME_PINS[family])
                      for family, model in acquisition.MODELS.items()},
@@ -32,6 +33,11 @@ def recipe():
         repair_review_above_changed_lines=qualification.MAX_LOCAL_EDIT_LINES,
         transplant_max_changed_lines=qualification.MAX_LOCAL_EDIT_LINES,
         fault_families=review.FAULT_FAMILIES)
+    if use_parasail:
+        value.update(kind=parasail.RECIPE_KIND, parasail_concurrency=parasail.CONCURRENCY,
+                     parasail_worker_sha256=artifacts.digest(Path(parasail.__file__)))
+        value['deployments']['gemma'] = dict(parasail.DEPLOYMENT, runtime_sha256=parasail.GENERATOR_SHA256)
+    return value
 
 
 def validate_recipe(path, expected_sha256):
@@ -46,6 +52,7 @@ def validate_recipe(path, expected_sha256):
         return fields
 
     decoded = json.loads(raw, object_pairs_hook=unique_fields)
-    if json.dumps(decoded, sort_keys=True) != json.dumps(recipe(), sort_keys=True):
+    expected = recipe(use_parasail=decoded.get('kind') == parasail.RECIPE_KIND)
+    if json.dumps(decoded, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError('Generation recipe differs from enforced acquisition settings')
     return raw

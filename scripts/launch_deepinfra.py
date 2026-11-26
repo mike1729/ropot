@@ -12,11 +12,14 @@ from time import sleep
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from scripts import openrouter_generation as parasail
+
 loop = importlib.import_module('src.data-pipeline.stage03.generation_loop')
 runtime_api = importlib.import_module('src.data-pipeline.stage03.deepinfra_runtime')
 generation = runtime_api.generation
 # Historical Stage 03 runtime aliases. Acquisition uses Gemma as actor and Qwen as donor.
 SOURCES = dict(qwen='actor', gemma='synthetic')
+MIXED_LAUNCH = 'whole-program-finite-launch-v2'
 
 # This interpreter owns the pinned tokenizer packages. No key or HTTP is needed.
 PREFLIGHT = '''import json,sys
@@ -56,7 +59,8 @@ def prepare(plan_path, output_dir, *, expected_plan_sha256, runtimes, generation
         raise ValueError('Changed experiment plan')
     plan, limits = loop.read(plan_path), loop.read(limits_path)
     families = list(plan['rounds'])
-    if (not families or set(families) - SOURCES.keys() or set(runtimes) != set(families)
+    runtime_families = set(families) - ({'gemma'} if plan.get('recipe_kind') == parasail.RECIPE_KIND else set())
+    if (not families or set(families) - SOURCES.keys() or set(runtimes) != runtime_families
             or set(max_tokens) != set(families) or set(limits) != set(families)
             or not runtime_api.positive(max_cost_usd) or type(parallel_rounds) is not bool):
         raise ValueError('Require finite matching rounds, runtimes, limits and a total ceiling')
@@ -70,6 +74,17 @@ def prepare(plan_path, output_dir, *, expected_plan_sha256, runtimes, generation
     jobs, total = {}, 0
     for family in families:
         planned, cap, limit = plan['rounds'][family], max_tokens[family], limits[family]
+        if family == 'gemma' and plan.get('recipe_kind') == parasail.RECIPE_KIND:
+            if planned['model'] != parasail.MODEL or cap != parasail.MAX_TOKENS:
+                raise ValueError('Gemma round differs from the Parasail recipe')
+            specification = dict(runtime=parasail.DEPLOYMENT, output_dir=str(directory / family),
+                                 requests=[dict(row, max_tokens=cap) for row in planned['requests']])
+            preflight = parasail.preflight(specification)
+            reserve = preflight['planned_max_cost_usd']
+            total += reserve
+            files[str(Path(parasail.__file__).resolve())] = generation.file_hash(parasail.__file__)
+            jobs[family] = dict(specification=specification, preflight=preflight, reserved_max_cost_usd=reserve)
+            continue
         if (type(cap) is not int or cap <= 0 or not planned['requests']
                 or any(type(limit[k]) is not int or limit[k] <= 0 for k in ('max_output_tokens', 'max_total_tokens'))
                 or cap > limit['max_output_tokens'] or not limit['evidence']):
@@ -106,6 +121,8 @@ def prepare(plan_path, output_dir, *, expected_plan_sha256, runtimes, generation
         plan_path = directory.parent / plan_path.name
     manifest = dict(kind='deepinfra-finite-launch-v1', plan=str(plan_path), generation_python=python,
                     files=files, rounds=jobs, max_cost_usd=max_cost_usd, reserved_max_cost_usd=total)
+    if plan.get('recipe_kind') == parasail.RECIPE_KIND:
+        manifest['kind'] = MIXED_LAUNCH
     if parallel_rounds:
         manifest['parallel_rounds'] = True
     output.mkdir(parents=True, exist_ok=False)
@@ -134,6 +151,15 @@ def _collect_round(job, current):
     return None
 
 
+def _uses_parasail(manifest, family):
+    return manifest['kind'] == MIXED_LAUNCH and family == 'gemma'
+
+
+def _command(manifest, family, job):
+    worker = ['-m', 'scripts.openrouter_generation'] if _uses_parasail(manifest, family) else [str(runtime_api.WORKER)]
+    return [manifest['generation_python'], *worker, job['round_file']]
+
+
 def _run_parallel(manifest, rounds, persist, key):
     """Own both process groups in the launcher, including interruption and reaping."""
     active, failed = {}, []
@@ -158,7 +184,7 @@ def _run_parallel(manifest, rounds, persist, key):
             persist()
             try:
                 with Path(current['child_log']).open('wb') as output:
-                    command = [manifest['generation_python'], str(runtime_api.WORKER), job['round_file']]
+                    command = _command(manifest, family, job)
                     active[family] = subprocess.Popen(command, start_new_session=True, stdout=output,
                                                        stderr=subprocess.STDOUT, cwd=ROOT)
             except OSError as error:
@@ -212,8 +238,7 @@ def _run_serial(manifest, rounds, persist):
         current.update(status='running', usage_complete=False)
         persist()
         try:
-            code = loop.run_child([manifest['generation_python'], str(runtime_api.WORKER), job['round_file']],
-                                  current, persist)
+            code = loop.run_child(_command(manifest, family, job), current, persist)
         finally:
             outcome = _collect_round(job, current)
             persist()
@@ -228,7 +253,8 @@ def launch(directory, *, expected_sha256):
     if generation.file_hash(path) != expected_sha256:
         raise ValueError('Changed launch manifest')
     manifest = loop.read(path)
-    if manifest['kind'] != 'deepinfra-finite-launch-v1' or type(manifest.get('parallel_rounds', False)) is not bool:
+    if (manifest['kind'] not in ('deepinfra-finite-launch-v1', MIXED_LAUNCH)
+            or type(manifest.get('parallel_rounds', False)) is not bool):
         raise ValueError('Unknown launch manifest')
     if ((directory / 'launch.claim').exists() or (directory / 'outcome.json').exists() or any((directory / family).exists()
             or (directory / f'{family}.log').exists() for family in manifest['rounds'])):
@@ -236,19 +262,25 @@ def launch(directory, *, expected_sha256):
     loop.check_files(manifest['files'])
     plan = loop.read(Path(manifest['plan']))
     from scripts.whole_program_acquisition import RUNTIME_PINS
-    if set(RUNTIME_PINS.values()).intersection(manifest['files'].values()) or (
+    if manifest['kind'] == MIXED_LAUNCH or set(RUNTIME_PINS.values()).intersection(manifest['files'].values()) or (
             plan.get('stage') == 'attacks' and 'roster' in plan):
         from scripts.whole_program_run import validate_run_launch
         validate_run_launch(directory, manifest, plan)
-    for job in manifest['rounds'].values():
+    for family, job in manifest['rounds'].items():
         loop.check_files({job['round_file']: job['round_sha256']})
-        if _preflight(loop.read(job['round_file']), manifest['generation_python']) != job['preflight']:
+        spec = loop.read(job['round_file'])
+        preflight = (parasail.preflight(spec) if _uses_parasail(manifest, family)
+                     else _preflight(spec, manifest['generation_python']))
+        if preflight != job['preflight']:
             raise ValueError('Rendered payload, package versions or reservation changed')
     # Recheck after the CPU preflights as well as before them.
     loop.check_files(manifest['files'])
     key = os.environ.get('DEEPINFRA_API_KEY', '')
-    if not key or any(c.isspace() for c in key):
-        raise ValueError('Export DEEPINFRA_API_KEY where the launcher runs')
+    for family in manifest['rounds']:
+        name = 'OPENROUTER_API_KEY' if _uses_parasail(manifest, family) else 'DEEPINFRA_API_KEY'
+        provider_key = os.environ.get(name, '')
+        if not provider_key or any(c.isspace() for c in provider_key):
+            raise ValueError(f'Export {name} where the launcher runs')
     # Keep the exclusive claim even after failure: another launcher must not
     # overwrite accounting or redispatch this job after a crash or interruption.
     with (directory / 'launch.claim').open('x') as claim:

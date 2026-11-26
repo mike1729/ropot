@@ -242,17 +242,43 @@ evidence available:
 .venv/bin/python -m scripts.check_construction_expansion
 ```
 
-### Expansion review bundle
+### Offline expansion bundle
 
-The expansion requires a pinned allocation, generation recipe and case-view
-binding before dispatch. The allocation records the initial queues, shard order,
-per-attempt spending ceilings and held-out assignments. It records the seven
-carried-in fresh development tasks, all 12 replay task IDs and the development-only
-exception for task 4371. Keep only training and development case contents in the
-private bundle and pin the held-out view digests.
+Build a draft from the pinned parent campaign, carried-in export and cohort.
 
-The launcher integration must verify the recipe and case-view pins and check
-canonical evidence that each shared wave has settled before proceeding.
+```sh
+.venv/bin/python -m scripts.whole_program_expansion OUTPUT_DIR
+```
+
+`allocation.json` gives the initial queues and ordered held-out allocations.
+It lists the seven carried-in fresh development tasks and the 12 replay task
+IDs separately. The review records their combined count and the task 4371
+exception, with the decision note pinned by hash.
+`case-views.json` pins the source evidence, private file and each fresh task's
+view. It also pins 90 confirmation and 95 held-back view digests.
+`generation-recipe.json` binds the Parasail/DeepInfra recipe. The allocation
+pins the recipe, shard order and per-attempt attack and editor spending
+ceilings. `review.json` gives the approval hashes, counts and aggregate
+reservation ceilings.
+Keep `private-case-views.json` local. It contains only the 313 training and
+15 development views.
+
+`load_review_bundle` takes both independent SHA-256 pins and rederives the
+roster and views from the pinned sources. `resolve_shared_queue` calculates
+the first-six selection, surplus and transfer from terminal dispositions for
+a settled shared prefix.
+
+The run launcher accepts expansion allocation and case-view pins in the
+existing campaign fields. Use `case-views.json` for its exposure-path argument.
+Approval remains pending Parasail repair and concurrency qualification and
+the remaining carried-in review checks. Build the draft after settling worker
+edits, since the recipe pins the worker source. Once every initial shard settles,
+`scripts.whole_program_run_export.export_run` checks the recorded queue assignments
+and merges the selected fresh triples with the pinned parent bytes. This retains
+all 19 existing development triples, including the 12 confirmation32 replays.
+The export records separate DeepInfra, archived Parasail and v2 Parasail actor
+identities, and `monitor_training prepare` checks them against the allocation
+and recipe pins. Confirmation and held-back tasks stay outside this export.
 
 ### Edit-type mix
 

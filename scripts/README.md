@@ -29,6 +29,7 @@ request and output bindings; they are not independent qualification commands.
 | `v2_attack_generation.py` | One guarded generation round |
 | `qwen_chunked_generation.py` | Split a round across bounded fresh Metal workers |
 | `deepinfra_generation.py` | Bounded raw-completion worker; [contract and limits](../docs/support/deepinfra-worker.md) |
+| `openrouter_generation.py` | Gemma actor attacks and repairs on `parasail/fp8`, with saved provider-checked streams |
 | `replay_deepinfra.py` | Offline saved-response replay through the worker and Docker verifier; [results and scope](../docs/support/deepinfra-qualification.md) |
 | `launch_deepinfra.py` | Offline preflight and explicit dispatch of pinned finite rounds; [usage](../docs/support/deepinfra-launcher.md) |
 | `deepinfra_live_controls.py` | Offline replay or explicit live rerun of the ten Gemma controls; [usage](../docs/support/deepinfra-live-controls.md) |
@@ -36,6 +37,14 @@ request and output bindings; they are not independent qualification commands.
 | `qwen_edits.py` | Apply exact original-relative replacements |
 | `qwen_native_tools.py` | Bounded native tool calls and feedback |
 | `native_multi_edit.py` | Atomic multi-site edits and automatic witness selection |
+
+Freeze `whole_program_recipe.recipe(use_parasail=True)` as `generation-recipe.json` and
+pin it in the allocation. Use `whole_program_run` to prepare and `launch_deepinfra launch` to dispatch.
+Export `OPENROUTER_API_KEY` for Gemma and `DEEPINFRA_API_KEY` for Qwen. Parasail
+runs up to eight requests at once. Gemma shards sharing this checkout take turns,
+while Qwen shards may overlap. Intake rechecks the saved request and stream before
+qualification. A pre-stream 402 or 429 retains its error body and leaves the slot
+eligible for the pinned continuation once the credit or rate limit issue is resolved.
 
 ## Development drivers
 

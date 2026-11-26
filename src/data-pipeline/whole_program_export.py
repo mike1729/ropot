@@ -228,7 +228,9 @@ def publish(output_dir, groups, *, allocation, recipe, generators, upstream_vers
     seen = set()
     pending_replay = set(replay_task_ids)
     actor = generators["actor"]
-    if amendment is None and not isinstance(actor, str):
+    if (amendment is None and not isinstance(actor, str)
+            and (json.loads(recipe) if isinstance(recipe, bytes) else recipe).get("kind")
+            != "whole-program-generation-recipe-v2"):
         raise ValueError("An unamended export requires a single actor generator")
     actors = {actor} if isinstance(actor, str) else set(actor)
     with artifacts.publication_directory(output_dir) as root:

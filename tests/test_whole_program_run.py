@@ -130,6 +130,25 @@ class WholeProgramRunTests(unittest.TestCase):
             launcher.launch(launch, expected_sha256=pin)
         self.assertFalse((launch / 'launch.claim').exists())
 
+    def test_v2_launch_binds_parasail_for_gemma_and_preserves_qwen_runtime(self):
+        run.artifacts.write_json(self.recipe_path, whole_program_recipe.recipe(use_parasail=True))
+        self.allocation['generation_recipe_sha256'] = run.artifacts.digest(self.recipe_path)
+        self.save_allocation()
+        directory, pin = self.prepare()
+        launch = directory / 'launch'
+        manifest = fixtures.read(launch / 'launch.json')
+        self.assertEqual(manifest['kind'], launcher.MIXED_LAUNCH)
+        self.assertEqual(fixtures.read(launch / 'round-gemma.json')['runtime'], launcher.parasail.DEPLOYMENT)
+        self.assertEqual(fixtures.read(launch / 'round-qwen.json')['runtime']['model'], acquisition.MODELS['qwen'])
+        with (patch.dict(os.environ, DEEPINFRA_API_KEY='fake', OPENROUTER_API_KEY=''),
+              patch.object(launcher, '_run_parallel') as dispatch):
+            with self.assertRaisesRegex(ValueError, 'OPENROUTER_API_KEY'):
+                launcher.launch(launch, expected_sha256=pin)
+            self.assertFalse((launch / 'launch.claim').exists())
+            with patch.dict(os.environ, OPENROUTER_API_KEY='fake'):
+                launcher.launch(launch, expected_sha256=pin)
+            dispatch.assert_called_once()
+
     def test_case_view_snapshot_is_part_of_each_canonical_launch(self):
         directory, pin = self.prepare()
         plan = fixtures.read(directory / 'plan.json')

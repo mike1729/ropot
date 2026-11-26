@@ -40,17 +40,28 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
             dataset_kind != HISTORICAL or manifest["selection_failures"]):
         raise ValueError("Frozen selection requires historical dataset kind and no advancement failures")
     counts = QUOTAS if dataset_kind == HISTORICAL else _selection_counts(allocation)
+    expanded = allocation["advancement_rule"] == training_format.EXPANSION_RULE
     amendment = manifest.get("amendment")
     if (amendment is None) != (expected_amendment_sha256 is None) or (
             amendment is not None and amendment["sha256"] != expected_amendment_sha256):
         raise ValueError("Export amendment differs from the independent amendment pin")
     if amendment is not None:
-        if dataset_kind != REDESIGNED:
-            raise ValueError("Only redesigned exports accept an amendment")
+        if dataset_kind != REDESIGNED or expanded:
+            raise ValueError("Only original redesigned exports accept an amendment")
         changes = data._read_pinned(root, amendment["path"], expected_amendment_sha256)
         counts = amended_counts(counts, changes, expected_allocation_sha256, manifest["generators"])
-    elif dataset_kind == REDESIGNED and not isinstance(manifest["generators"]["actor"], str):
-        raise ValueError("An unamended export requires a single actor generator")
+    elif dataset_kind == REDESIGNED and (expanded or not isinstance(manifest["generators"]["actor"], str)):
+        recipe_ref = manifest["generation_recipe"]
+        recipe = (data._read_pinned(root, recipe_ref["path"], recipe_ref["sha256"])
+                  if recipe_ref["sha256"] == allocation.get("generation_recipe_sha256") else {})
+        actors = _actor_generators(manifest["generators"])
+        if recipe.get("kind") != "whole-program-generation-recipe-v2":
+            raise ValueError("An unamended export requires a single actor generator or a pinned v2 recipe")
+        if expanded:
+            if manifest["generators"] != expansion_generators(allocation, recipe):
+                raise ValueError("Expansion generators differ from the pinned carried-in and v2 deployments")
+        elif len(actors) != 2 or actors[-1] != recipe["deployments"]["gemma"]["runtime_sha256"]:
+            raise ValueError("Mixed actors differ from the pinned v2 recipe")
     groups = _selection(allocation, manifest["selection_failures"], counts)
     if dataset_kind == REDESIGNED:
         cohort_sizes = _cohort_sizes(allocation, counts["twin_continuation"], len(groups["twin_continuation"]))
@@ -72,6 +83,8 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
         record["amendment"] = amendment
         if "development" in changes["selection_counts"]:
             record["development_minimum"] = counts["development"]["minimum"]
+    if expanded:
+        record["development_minimum"] = counts["development"]["minimum"]
     if dataset_kind == REDESIGNED:
         record["twin_cohort_sizes"] = cohort_sizes
         updates = matched_checkpoint_updates(cohort_sizes)
@@ -132,6 +145,15 @@ def _actor_generators(generators):
     return allowed
 
 
+def expansion_generators(allocation, recipe):
+    carried = allocation["carried_generators"]
+    deployments = recipe["deployments"]
+    if carried["synthetic"] != deployments["qwen"]["runtime_sha256"]:
+        raise ValueError("Fresh and carried-in Qwen generators differ")
+    actors = [*_actor_generators(carried), deployments["gemma"]["runtime_sha256"]]
+    return dict(actor=list(dict.fromkeys(actors)), synthetic=carried["synthetic"])
+
+
 def _cohort_sizes(allocation, requirement, full_size):
     minimum = requirement["minimum"] if isinstance(requirement, dict) else None
     sizes = allocation.get("twin_cohort_sizes", [] if minimum is not None else [full_size])
@@ -164,6 +186,8 @@ def _selection(allocation, failed_task_ids, counts):
     rule = allocation["advancement_rule"]
     if rule == "frozen-corpus-v1":
         groups = {group: allocation["groups"][group] for group in counts}
+    elif rule == training_format.EXPANSION_RULE:
+        groups, _ = training_format.expansion_selection(allocation, failed_task_ids)
     elif rule == "first-qualified-v1":
         candidates = allocation["candidate_order"]
         development_is_candidates = "development" in candidates
@@ -297,9 +321,10 @@ def read_prepared(prepared_root, *, expected_prepared_sha256):
         raise ValueError("Unsupported prepared dataset kind")
     if "development_minimum" in record:
         minimum = record["development_minimum"]
-        if (record["dataset_kind"] != REDESIGNED or not record.get("amendment")
+        frozen = record.get("amendment") or record.get("selection_rule") == training_format.EXPANSION_RULE
+        if (record["dataset_kind"] != REDESIGNED or not frozen
                 or type(minimum) is not int or not 0 < minimum <= len(record["groups"]["development"])):
-            raise ValueError("Prepared development minimum requires a valid amended panel")
+            raise ValueError("Prepared development minimum requires an amended or expansion panel")
     if "twin_checkpoint_updates" in record and tuple(record["twin_checkpoint_updates"]) != (
             matched_checkpoint_updates(record.get("twin_cohort_sizes", ()))):
         raise ValueError("Prepared twin checkpoint updates differ from the common cohort schedule")

@@ -162,6 +162,12 @@ def _process_round(directory, cells, expected_launch_sha256, recovery, reuse_onl
             return
 
         def review(packet):
+            if plan.get('recipe_kind') == acquisition.parasail.RECIPE_KIND:
+                private = {tuple(case['input'].split()) for case in cell['task']['audit']}
+                witnesses = [*packet.get('witnesses', {}).values(), packet.get('witness'),
+                             packet.get('actor_fault', {}).get('witness'), packet.get('donor_fault', {}).get('witness')]
+                if any(witness and tuple(witness['input'].split()) in private for witness in witnesses):
+                    raise exporter.RejectedProgram('Review witness coincides with a private audit input')
             if decisions is None:
                 packets[key] = packet
                 raise _ReviewPending
@@ -172,7 +178,9 @@ def _process_round(directory, cells, expected_launch_sha256, recovery, reuse_onl
 
         try:
             path = directory / 'qualification' / str(task_id) / role
-            accepted[key] = _certify(cell, role, reply, path, verify, review)
+            generator = (acquisition.parasail.GENERATOR_SHA256
+                         if plan.get('recipe_kind') == acquisition.parasail.RECIPE_KIND else None)
+            accepted[key] = _certify(cell, role, reply, path, verify, review, repair_generator_sha256=generator)
             row['status'] = 'accepted'
         except _ReviewPending:
             row['status'] = 'pending_review'

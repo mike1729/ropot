@@ -44,14 +44,17 @@ def _settled_round(directory, stage, attempt, cells, campaign, pins, *, continua
     manifest = acquisition._read(manifest_path, launch_sha)
     plan_sha = manifest['files'][str(plan_path)]
     plan = acquisition._read(plan_path, plan_sha)
+    kind = run.recipe_kind(pins)
     roles = acquisition.ROLES[stage] if continuation is None else {continuation: acquisition.ROLES[stage][continuation]}
     if (manifest['plan'] != str(plan_path) or plan.get('stage') != stage or plan.get('attempt') != attempt
             or plan['roster'] != _roster(cells) or plan.get('continuation_family') != continuation
+            or plan.get('recipe_kind') != kind
             or plan.get('campaign') != (campaign if continuation is None else None)
             or roles.keys() != plan['rounds'].keys() or roles.keys() != manifest['rounds'].keys()):
         raise ValueError(f'Saved acquisition round differs from its canonical worklist: {directory}')
     for family in roles:
-        expected = [acquisition.round_request(stage, cell, attempt, family) for cell in cells]
+        expected = [acquisition.round_request(stage, cell, attempt, family, recipe_kind=kind)
+                    for cell in cells]
         if plan['rounds'][family]['requests'] != expected:
             raise ValueError(f'Saved acquisition requests differ from their certified inputs: {directory}')
     run._require_pins(manifest, pins if predecessor is None else predecessor)
@@ -110,15 +113,20 @@ def _trace_shard(campaign, target=None):
     initial, cells, _, pins = run.load_shard(campaign, reuse_only=True)
     rows, accepted = _settled_round(initial, 'attacks', 1, cells, campaign, pins)
     failures, next_cells = {}, []
+    routed = run.recipe_kind(pins) == acquisition.parasail.RECIPE_KIND
     for cell in cells:
         identifier = cell['task']['task_id']
         bad = next((rows[identifier, role] for role in acquisition.ROLES['attacks'].values()
                     if rows[identifier, role]['status'] != 'accepted'), None)
         if bad is not None:
             failures[identifier] = _failure(bad, 'attacks')
+            continue
+        cell = dict(cell, **{role: accepted[identifier, role] for role in acquisition.ROLES['attacks'].values()})
+        if routed and acquisition.repair_witness_is_private(cell):
+            failures[identifier] = dict(status='repair_ineligible', reason='Repair witness matches a private audit input',
+                                        evidence=rows[identifier, 'actor_attack']['attempt_evidence'])
         else:
-            next_cells.append(dict(cell, **{role: accepted[identifier, role]
-                                           for role in acquisition.ROLES['attacks'].values()}))
+            next_cells.append(cell)
 
     qualified = []
     for stage in ('repair', 'transplant'):

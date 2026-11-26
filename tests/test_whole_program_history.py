@@ -66,6 +66,29 @@ class CanonicalRoundTests(unittest.TestCase):
                 self.settle(self.cells)
             replay.assert_not_called()
 
+    def test_private_witness_excludes_only_affected_cell_from_repair(self):
+        cells = [self.fixture.acquisition.cell(task_id) for task_id in (87, 88)]
+        cells[0]['actor_attack']['witnesses']['named']['input'] = ' PRIVATE-AUDIT\n'
+        good = 88
+        attempt_evidence = dict(path='pinned-attempt.json', sha256='a' * 64)
+        rows = {(i, role): dict(status='accepted', attempt_evidence=attempt_evidence)
+                for i in (87, good) for role in ('actor_attack', 'donor_attack')}
+        attacks = {(cell['task']['task_id'], role): cell[role]
+                   for cell in cells for role in ('actor_attack', 'donor_attack')}
+        repair_rows = {(good, 'benign'): dict(status='rejected', role='benign', attempt_evidence=attempt_evidence)}
+        with (patch.object(history.run, 'load_shard', return_value=(self.directory, cells, 1, {})),
+              patch.object(history.run, 'recipe_kind', return_value=history.acquisition.parasail.RECIPE_KIND),
+              patch.object(history, '_settled_round',
+                           side_effect=[(rows, attacks), (rows, attacks), *[(repair_rows, {})] * 3]) as settle):
+            _, worklist, _ = history.editor_worklist({}, 'repair', 1)
+            self.assertEqual([cell['task']['task_id'] for cell in worklist], [good])
+            _, failures = history._trace_shard({})
+        self.assertEqual(failures[87]['status'], 'repair_ineligible')
+        self.assertEqual(failures[87]['evidence'], attempt_evidence)
+        self.assertEqual(failures[good]['status'], 'repair_exhausted')
+        for call in settle.call_args_list[-3:]:
+            self.assertEqual([cell['task']['task_id'] for cell in call.args[3]], [good])
+
     def test_overlapping_first_passes_share_sandbox_results_and_review_packet(self):
         root = self.directory.parent / 'runs'
         directory = root / 'allocation' / 'attacks' / 'shard-00'

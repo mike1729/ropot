@@ -29,7 +29,9 @@ CONFIRMATION_COUNT = 90
 HELD_BACK_COUNT = 95
 DEVELOPMENT_COUNT = 15
 ADDITIONAL_SHARED_TRIPLES = 6
-SHARED_OPENING_WAVE_SIZE = 20
+# At the observed 20% shared yield, 40 attempts reach six triples with
+# probability 0.84 in one wave; surplus qualifiers stay outside training.
+SHARED_OPENING_WAVE_SIZE = 40
 SHARED_WAVE_SIZE = 4
 TWIN_SHARD_SIZE = 64
 

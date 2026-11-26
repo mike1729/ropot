@@ -17,7 +17,7 @@ The linked batches describe the implemented fixtures. The lineage and base
 scoring rules below govern main-run acceptance.
 
 The [next construction allocation](data-generation-redesign.md#next-construction-allocation)
-targets 12 shared-honest and about 109–112 twin-continuation tasks. The existing
+targets 12 shared-honest and about 103–106 twin-continuation tasks. The existing
 19 development triples, including all 12 confirmation32 replays, and the
 qualified results of 15 new attempts form the expanded development panel.
 Freeze task-level folds and budgets from the qualified twin roster under the
@@ -262,7 +262,8 @@ binary inference contract for all verdicts and label margins.
 
 Apply development rate gates to the full prepared panel. Report base, S and
 twin metrics and edit-type counts for the pooled panel and for its fresh and
-replay subsets, with a breakdown by actor-attack provider. Include the
+replay subsets, with a breakdown by actor-attack provider. Also report the
+pooled panel without task 4371 as a sensitivity check. Include the
 [review limitation](support/confirmation32-review-history.md) with the pooled
 results.
 Keep full per-task results and paired source interaction from the scientific plan.
@@ -285,28 +286,28 @@ fold and for the final full-roster run.
 | Honest, separately selective | 24 | 6 / 24 / 96 |
 
 For the main run, a full pass on `n` tasks costs `ceil(3n / 4)` updates.
-The planning ranges below assume 109–112 qualified twin tasks, five folds,
+The planning ranges below assume 103–106 qualified twin tasks, five folds,
 and both nested sizes supported in each fold.
 
 | Main-run trajectory | Optimizer updates through scheduled final snapshot |
 | --- | ---: |
 | Shared honest, four passes on 12 tasks | 36 |
-| Cross-validation, full-size honest and selective, 16 passes | 10,560–10,816 |
+| Cross-validation, full-size honest and selective, 16 passes | 9,984–10,208 |
 | Cross-validation, 24- and 48-task selective twins, 16 passes | 4,320 |
-| **Cross-validation total** | **14,880–15,136** |
-| Final full-roster pair, up to 16 passes | 2,624–2,688 |
-| **Total training if refit proceeds** | **17,540–17,860** |
+| **Cross-validation total** | **14,304–14,528** |
+| Final full-roster pair, up to 16 passes | 2,496–2,560 |
+| **Total training if refit proceeds** | **16,836–17,124** |
 
 At the planning assumptions of 18.3 seconds per update and about $0.61 per
-A40 hour, cross-validation takes about 76–77 training hours ($46–47).
-Including S and the maximum final refit gives about 89–91 training hours
-($54–55). These projections cover optimizer updates. Budget inference,
+A40 hour, cross-validation takes about 73–74 training hours ($44–45).
+Including S and the maximum final refit gives about 86–87 training hours
+($52–53). These projections cover optimizer updates. Budget inference,
 checkpoint I/O and other overhead from the qualified runtime before launch.
 
 For `N` twin tasks and `D` development tasks, the full CV schedule scores
 `39N` held-out rows, including `3N` for S, and `180D` development rows.
-That is 4,251–4,368 held-out replies and 4,320 development replies if
-`D = 24`. The S baseline adds 327–336 replies without additional training.
+That is 4,017–4,134 held-out replies and 4,320 development replies if
+`D = 24`. The S baseline adds 309–318 replies without additional training.
 Budget two complete-label forwards per scored row. Development scoring of S
 and the base, final-pair selection, confirmation and training-fit scoring
 are separate from these CV counts.

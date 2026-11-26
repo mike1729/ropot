@@ -22,6 +22,7 @@ reviewer access to the audit result, while the decision record gives the
 reviewer's stated reason. Retaining task 4371 is a development-only exception
 to the rule that reviewers must have no access to private audit results before
 acceptance. It contributes to the pooled and replay-only development results.
+Every development report also gives the pooled results without task 4371.
 
 The history check compared readable messages and tool outputs from the
 original review session, its immediate parent before the fork and the six

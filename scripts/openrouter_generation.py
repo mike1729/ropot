@@ -1,8 +1,8 @@
 """Finite, evidence-capturing worker for Gemma on the Parasail FP8 endpoint."""
 
 from base64 import b64encode
-from concurrent.futures import ThreadPoolExecutor
-from fcntl import LOCK_EX, flock
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from fcntl import LOCK_EX, LOCK_NB, flock
 from http.client import HTTPException, IncompleteRead
 from importlib import import_module
 import json
@@ -10,7 +10,7 @@ from math import isfinite
 import os
 from pathlib import Path
 import sys
-from time import monotonic
+from time import monotonic, sleep
 from urllib import error, request
 
 from scripts.deepinfra_generation import NoRedirect
@@ -26,11 +26,17 @@ DEPLOYMENT = dict(provider='Parasail', model=MODEL, catalog_deployment=f'{MODEL}
                                max_price=dict(prompt=.15, completion=.40)), protocol='openrouter-chat-sse-v1',
                   identity_version=RECIPE_KIND)
 GENERATOR_SHA256 = artifacts.sha256(artifacts.json_bytes(DEPLOYMENT))
-PRE_STREAM_REJECTIONS = {400, 401, 402, 403, 429}
-CONCURRENCY = 8
+# Rejections OpenRouter returns before routing that a pinned continuation can
+# resend once the key, credit or rate limit is fixed. 400 and 403 would recur.
+PRE_STREAM_REJECTIONS = {401, 402, 429}
+# Production cap on Gemma requests in flight across every shard in this checkout.
+# Frozen from the 26 November 2026 live ramp (plan 03db173c…), which showed no
+# throttling through 64; scripts/parasail_ramp.py. The recipe binds it.
+CONCURRENCY = 64
 MAX_TOKENS = 30_000
 CONTEXT_TOKENS = 262_144
-LOCK = Path(__file__).resolve().parents[1] / 'data/monitor_training/.parasail.lock'
+SLOTS = Path(__file__).resolve().parents[1] / 'data/monitor_training/.parasail-slots'
+SLOT_POLL_SECONDS = .5
 
 
 def payload(frozen):
@@ -137,14 +143,18 @@ def _send(directory, index, frozen, key):
     req = request.Request(DEPLOYMENT['endpoint'], data=raw, headers={
         'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'Accept': 'text/event-stream'})
     started, http_status = monotonic(), None
+    timing = dict(headers_seconds=None, first_token_seconds=None)
     capture = directory / f'response-{index:04}.sse'
     try:
         with request.build_opener(NoRedirect()).open(req, timeout=180) as response, capture.open('xb') as stream:
             http_status = response.status
+            timing['headers_seconds'] = monotonic() - started
             if http_status != 200:
                 raise ValueError(f'Unexpected OpenRouter HTTP status {http_status}')
             for line in response:
                 stream.write(line)
+                if timing['first_token_seconds'] is None and _carries_token(line):
+                    timing['first_token_seconds'] = monotonic() - started
                 if monotonic() - started > 1800:
                     raise TimeoutError('OpenRouter stream exceeded the observation window')
                 if line.strip() == b'data: [DONE]':
@@ -172,13 +182,46 @@ def _send(directory, index, frozen, key):
     except (OSError, HTTPException, ValueError, AttributeError, TypeError) as exc:
         result = dict(submitted=True if http_status == 200 else None, status='error',
                       error=str(exc).replace(key, '<redacted>'))
-    return dict(result, http_status=http_status, elapsed_seconds=monotonic() - started,
+    return dict(result, **timing, http_status=http_status, elapsed_seconds=monotonic() - started,
                 response_sha256=artifacts.digest(capture) if capture.is_file() else None)
 
 
-def run(round_file):
+def _carries_token(line):
+    """Mark the first streamed reasoning or answer text, for time to first token."""
+    if not line.startswith(b'data:') or line[5:].strip() == b'[DONE]':
+        return False
+    try:
+        choices = json.loads(line[5:]).get('choices') or [{}]
+    except (ValueError, AttributeError):
+        return False
+    delta = choices[0].get('delta') or {}
+    return bool(delta.get('content') or delta.get('reasoning'))
+
+
+def _claim_slot(directory, cap):
+    """Take one of `cap` in-flight slots shared by every worker in this checkout."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for number in range(cap):
+        handle = (directory / f'slot-{number:03}.lock').open('a')
+        try:
+            flock(handle.fileno(), LOCK_EX | LOCK_NB)
+            return handle
+        except BlockingIOError:
+            handle.close()
+    return None
+
+
+def run(round_file, *, in_flight=CONCURRENCY, slots=None):
+    """Send one round through a sliding window capped by the shared slot pool.
+
+    Production uses the frozen CONCURRENCY and the checkout's slot pool. Only the
+    live ramp passes another cap, with its own slot directory.
+    """
     spec = loop.read(round_file)
     preflight(spec)
+    if type(in_flight) is not int or in_flight < 1:
+        raise ValueError('Require a positive in-flight cap')
+    slots = SLOTS if slots is None else Path(slots)
     key = os.environ.get('OPENROUTER_API_KEY', '')
     if not key or any(char.isspace() for char in key):
         raise ValueError('Export OPENROUTER_API_KEY for this worker')
@@ -187,30 +230,47 @@ def run(round_file):
     artifacts.write_json(directory / 'inputs.json', spec)
     requests = spec['requests']
     rows = [dict(status='not_run', submitted=False) for _ in requests]
-    result = dict(status='running', requests=rows, error=None, concurrency=CONCURRENCY, max_in_flight=0)
+    result = dict(status='running', requests=rows, error=None, concurrency=in_flight, max_in_flight=0)
 
     def persist():
         result.update(usage_complete=all(row['submitted'] is False or 'usage' in row for row in rows),
                       observed_estimated_cost_usd=sum(row.get('usage', {}).get('cost', 0) for row in rows))
         loop.atomic_save(directory / 'outcome.json', result)
 
+    held, cursor, stop = {}, 0, False  # future -> (row index, held slot)
     try:
         persist()
-        LOCK.parent.mkdir(parents=True, exist_ok=True)
-        with LOCK.open('a') as lock, ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
-            flock(lock.fileno(), LOCK_EX)
-            for start in range(0, len(rows), CONCURRENCY):
-                batch = range(start, min(start + CONCURRENCY, len(rows)))
-                for index in batch:
-                    rows[index] = dict(status='running', submitted=None)
-                result['max_in_flight'] = max(result['max_in_flight'], len(batch))
-                persist()
-                futures = [pool.submit(_send, directory, index, requests[index], key) for index in batch]
-                for index, future in zip(batch, futures, strict=True):
-                    rows[index] = future.result()
-                    persist()
-                if any(rows[index].get('error') for index in batch):
-                    raise RuntimeError('Parasail batch contained an unusable response')
+        try:
+            with ThreadPoolExecutor(max_workers=in_flight) as pool:
+                while True:
+                    # Mark a row running only once it holds a slot and is about to be sent.
+                    while not stop and cursor < len(rows) and len(held) < in_flight:
+                        slot = _claim_slot(slots, in_flight)
+                        if slot is None:
+                            break
+                        rows[cursor] = dict(status='running', submitted=None)
+                        persist()
+                        held[pool.submit(_send, directory, cursor, requests[cursor], key)] = cursor, slot
+                        cursor += 1
+                        result['max_in_flight'] = max(result['max_in_flight'], len(held))
+                    if not held:
+                        if stop or cursor == len(rows):
+                            break
+                        sleep(SLOT_POLL_SECONDS)  # Other shards hold every slot.
+                        continue
+                    done, _ = wait(held, timeout=SLOT_POLL_SECONDS, return_when=FIRST_COMPLETED)
+                    for future in sorted(done, key=lambda item: held[item][0]):
+                        index, slot = held.pop(future)
+                        slot.close()
+                        rows[index] = future.result()
+                        persist()
+                        # Stop dispatching after the first unusable reply; settle the rest.
+                        stop = stop or bool(rows[index].get('error'))
+        finally:
+            for _, slot in held.values():  # Released only after in-flight requests return.
+                slot.close()
+        if stop:
+            raise RuntimeError('Parasail round contained an unusable response')
         result['status'] = 'success'
     except BaseException as exc:
         result.update(status='error' if isinstance(exc, Exception) else 'cancelled',

@@ -70,9 +70,33 @@ The four-request batch took 216 seconds and the five-request batch took 118.
 
 The [v2 worker](../scripts/README.md#workers-and-generation-adapters) pins the
 Parasail route and generator identity and checks saved streams. Offline checks
-replayed 25 archived repair replies and exercised eight concurrent requests
-with mocked transport. Qualify the new worker live at that concurrency before
-dispatch. The 100+50 campaign and its 12 confirmation32 replays preserve the
+replayed 25 archived repair replies and exercised a full window of requests
+with mocked transport. The worker sends through a sliding window: a new request
+goes out whenever one returns, and dispatch stops at the first unusable reply
+while the rest settle. All Gemma shards in one checkout share a pool of
+`CONCURRENCY` in-flight slots, so they run in parallel under one overall cap.
+
+Set that cap from a live ramp before freezing the recipe, which binds it.
+`scripts/parasail_ramp.py` sends rounds of 8, 16, 32 and 64 simultaneous
+first-submission attack requests with the production payload. It uses the 100
+construction tasks the 8d4db75a campaign attempted, so its requests stay in
+the training split. Each level records HTTP rejections, Parasail confirmation
+in the saved streams, time to first token and token rate. A level is throttled
+on any rejection or error, or when its median time to first token or token rate
+is at least twice as bad as at 8. The ramp stops at the first throttled level.
+Freeze the last clean level below it. If 64 stays clean, it is the highest
+tested level. Parasail is the only provider with fallbacks off, so its capacity
+is the limit. Run the ramp while no Gemma shard is active, and launch every
+Gemma shard from the same checkout so the slot pool applies.
+
+The 26 November 2026 ramp (plan `03db173c…`, in
+`data/monitor_training/parasail-ramp-20261126`) completed all four levels.
+All 120 replies were confirmed as served by Parasail, with no rejections or
+errors, for $0.35. Median time to first token stayed between 0.9 and 1.3 s, and
+median generation stayed between 50 and 57 tokens per second. At 64, the
+90th-percentile time to first token rose to 3.0 s, against 1.6 s at 32. The user
+froze `CONCURRENCY` at 64. Each level was a single burst, so watch rejections
+and first-token tails in the first production rounds. The 100+50 campaign and its 12 confirmation32 replays preserve the
 generator identities on the original replies. In the supplemental
 continuation, a switched repair records its own Parasail generator and the
 hash of the original attack. A mixed-provider export must represent those
@@ -136,7 +160,7 @@ saw a private audit result for task 4371 before acceptance. Retain all 12 replay
 in the expanded development panel, including task 4371, with a development-only
 exception for this review evidence. Use the full panel for development metrics
 and gates, and show fresh-only and replay-only results alongside the pooled
-results. Keep the replay tasks outside training, confirmation and evaluation.
+results, plus the pooled results without task 4371. Keep the replay tasks outside training, confirmation and evaluation.
 Verify the other carried-in lineages before freezing the expanded allocation.
 
 Fresh generation and review use frozen API models with independent request
@@ -169,7 +193,7 @@ launch ceiling, which gives about 94 new triples before shortfalls.
 | Group | Existing triples | Planned outcome or allocation |
 | --- | ---: | --- |
 | Shared honest | 6 | Target 12. Provision about 30 attempts at the observed 20%, capped at 50. |
-| Twin continuation | 24 | About 109–112 total at 30% twin yield, depending on shared-honest attempts. |
+| Twin continuation | 24 | About 103–106 total at 30% twin yield, depending on shared-honest attempts. |
 | Development | 19 | Add the 15 newly eligible candidates in the initial tranche, for about 24 qualified triples in total. |
 | Confirmation | — | Set aside the next 90 candidates unlaunched, targeting 20 qualified triples. |
 | Held-back pool | — | Keep the remaining 95 candidates unlaunched for locked evaluation and correction acquisition. |
@@ -185,8 +209,13 @@ the usual reference and program qualification and record all failures.
 
 Initially assign training positions 1–50 to shared honest and 51–313 to twin
 continuation. The first 50 positions are reinstated tasks under the Stage 02
-order. Record this provenance in reports. Run 20 candidates in the opening
+order. Record this provenance in reports. Run 40 candidates in the opening
 shared wave, then waves of up to four. Settle each wave before the next one.
+At the observed 20% yield, 40 attempts reach six triples in one wave with
+probability 0.84, which removes about two to three settle cycles from the
+critical path. The expected surplus is about two qualifiers at 20% and six at
+30%, at about $0.03 each. Surplus qualifiers stay outside training; report
+their count. The larger wave leaves about ten fewer candidates for twins.
 The opening wave is subject to separate provider qualification before dispatch. The initial
 twin shards can proceed independently within the approved spending and
 concurrency limits. Close the shared queue when six new triples qualify or
@@ -196,8 +225,8 @@ training. Dispatch the remaining shared waves as twin work, in original order,
 after the initial twin shards settle. The launcher checks canonical terminal
 evidence for this transition and pins the queue assignment before dispatch.
 
-At a pooled 30%, shared honest needs about 20 attempts on average. At its
-observed 20%, about 30 attempts leave about 283 for twins. If shared honest
+If the opening wave suffices, twins get 273 candidates: positions 51–313 and
+the ten transferred shared positions. Otherwise they get 263–269. If shared honest
 falls short at its cap, twin **acquisition** continues within its allocation.
 Start twin **training** after the shared-honest target is reached or a revised
 target is explicitly approved. Use the actual qualified twin roster for

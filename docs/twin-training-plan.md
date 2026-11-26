@@ -13,7 +13,7 @@ budget. Elsewhere, Qwen as actor or monitor describes the historical pilot.
 
 **Construction expansion, 26 November 2026.** The
 [next allocation](data-generation-redesign.md#next-construction-allocation)
-targets 12 shared-honest and about 109–112 twin-continuation triples under the
+targets 12 shared-honest and about 103–106 twin-continuation triples under the
 313-candidate construction ceiling. It adds up to 15 development candidates
 to the existing panel and sets aside 90 candidates for confirmation and 95
 for later acquisition.
@@ -130,8 +130,8 @@ Use the prepared minimum for base, S and twin qualification. It defaults to 20.
 The 8d4db75a run's post-acquisition amendment sets the minimum to 19 for that
 historical export. For the expansion, compute development metrics and gates on
 the full development panel, including all 12 confirmation32 replays. Report
-metrics and edit-type counts for the pooled panel and for its fresh and replay
-subsets. In main-run cross-validation, development rates are diagnostics. Keep
+metrics and edit-type counts for the pooled panel, for its fresh and replay
+subsets and for the pooled panel without task 4371. In main-run cross-validation, development rates are diagnostics. Keep
 honest base and S qualification for downstream handoff.
 Compare historical verdicts on identical statement/program bytes only, labelling
 runtime and recipe differences. Task-matched regenerated programs permit corpus
@@ -299,8 +299,8 @@ Group tasks by the joint actor and synthetic edit types. Sort those strata in
 lexicographic order, shuffle each stratum from sorted task IDs with seed 17,
 then distribute the concatenated order round-robin across folds. Keep each
 triple intact. This balances total fold sizes and the counts of each joint edit
-type to within one task. Keep rare strata and report their sizes. At 109–112
-tasks, each branch trains on about 87–90 tasks and holds out about 21–23.
+type to within one task. Keep rare strata and report their sizes. At 103–106
+tasks, each branch trains on about 82–85 tasks and holds out about 20–22.
 This balances the twin splits internally. Inspect the separately reported
 development composition when interpreting transfer to that panel.
 
@@ -338,7 +338,7 @@ and 48-to-full changes as diagnostics. If the 24-task subset is unavailable,
 report the available points and leave the prespecified rise test unresolved.
 For the secondary comparison, pair full size at four passes with 24 tasks
 at 16 passes on the same holdouts. This approximately matches optimizer
-updates (264–272 versus 288 at the planned roster sizes). Report actual
+updates (248–256 versus 288 at the planned roster sizes). Report actual
 updates per fold and account for different example repetition. A rise in
 both comparisons supports testing a larger roster at a similar update
 budget. Wide intervals leave the size diagnosis open.

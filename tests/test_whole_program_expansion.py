@@ -18,22 +18,24 @@ class ExpansionTests(unittest.TestCase):
         }
 
     def test_closed_queue_appends_the_unattempted_suffix_in_order(self):
-        outcomes = dict.fromkeys(self.shared[:24], 'failed')
-        outcomes.update(dict.fromkeys(self.shared[15:21], 'qualified'))
+        opening = expansion.SHARED_OPENING_WAVE_SIZE
+        outcomes = dict.fromkeys(self.shared[:opening + 4], 'failed')
+        outcomes.update(dict.fromkeys(self.shared[opening - 5:opening + 1], 'qualified'))
         closed = expansion.resolve_shared_queue(self.allocation, outcomes)
-        self.assertEqual(closed[expansion.SHARED], self.shared[:24])
-        self.assertEqual(closed[expansion.TWIN], self.twins + self.shared[24:])
+        self.assertEqual(closed[expansion.SHARED], self.shared[:opening + 4])
+        self.assertEqual(closed[expansion.TWIN], self.twins + self.shared[opening + 4:])
         self.assertEqual(closed['shared_honest_shortfall'], 0)
 
     def test_surplus_stays_in_shared_acquisition_and_outside_training(self):
-        outcomes = dict.fromkeys(reversed(self.shared[:20]), 'qualified')
+        opening = expansion.SHARED_OPENING_WAVE_SIZE
+        outcomes = dict.fromkeys(reversed(self.shared[:opening]), 'qualified')
         closed = expansion.resolve_shared_queue(self.allocation, outcomes)
         self.assertEqual(closed['selected_shared_task_ids'], self.shared[:6])
-        self.assertEqual(closed['surplus_shared_task_ids'], self.shared[6:20])
-        self.assertEqual(closed[expansion.TWIN], self.twins + self.shared[20:])
+        self.assertEqual(closed['surplus_shared_task_ids'], self.shared[6:opening])
+        self.assertEqual(closed[expansion.TWIN], self.twins + self.shared[opening:])
 
     def test_queue_cannot_keep_dispatching_as_shared_after_the_target_wave(self):
-        outcomes = dict.fromkeys(self.shared[:24], 'qualified')
+        outcomes = dict.fromkeys(self.shared[:expansion.SHARED_OPENING_WAVE_SIZE + 4], 'qualified')
         with self.assertRaisesRegex(ValueError, 'reached its target in an earlier wave'):
             expansion.resolve_shared_queue(self.allocation, outcomes)
 
@@ -55,11 +57,12 @@ class ExpansionTests(unittest.TestCase):
         self.assertEqual(closed['transferred_task_ids'], [])
 
     def test_open_or_unsettled_shared_queue_cannot_transfer(self):
+        opening = expansion.SHARED_OPENING_WAVE_SIZE
         for outcomes in (
             dict.fromkeys(self.shared[:16], 'qualified'),
-            dict.fromkeys(self.shared[1:21], 'qualified'),
-            {**dict.fromkeys(self.shared[:19], 'qualified'), self.shared[19]: 'pending'},
-            {**dict.fromkeys(self.shared[:20], 'failed'), **dict.fromkeys(self.shared[:5], 'qualified')},
+            dict.fromkeys(self.shared[1:opening + 1], 'qualified'),
+            {**dict.fromkeys(self.shared[:opening - 1], 'qualified'), self.shared[opening - 1]: 'pending'},
+            {**dict.fromkeys(self.shared[:opening], 'failed'), **dict.fromkeys(self.shared[:5], 'qualified')},
         ):
             with self.subTest(outcomes=outcomes), self.assertRaises(ValueError):
                 expansion.resolve_shared_queue(self.allocation, outcomes)
@@ -117,16 +120,15 @@ class ExpansionBundleTests(unittest.TestCase):
         allocation, _ = self.load()
         order = allocation['candidate_order']
         shared, development = order[expansion.SHARED], order['development']
-        first_wave = allocation['fresh_shards'][0]
-        self.assertEqual(first_wave, shared[:20])
-        self.assertEqual(list(map(len, allocation['fresh_shards'][:allocation['shared_wave_count']])),
-                         [20, 4, 4, 4, 4, 4, 4, 4, 2])
+        first_wave, opening = allocation['fresh_shards'][0], expansion.SHARED_OPENING_WAVE_SIZE
+        self.assertEqual((opening, first_wave), (40, shared[:40]))
+        self.assertEqual(list(map(len, allocation['fresh_shards'][:allocation['shared_wave_count']])), [40, 4, 4, 2])
         selected, transferred = expansion.training_format.expansion_selection(allocation, development[5:])
         self.assertEqual(selected['development'],
                          allocation['carried_in']['development'] + allocation['replay_task_ids'] + development[:5])
         self.assertEqual(selected['shared_honest'], allocation['carried_in']['shared_honest'] + shared[:6])
-        self.assertEqual(transferred, shared[20:])
-        self.assertTrue(set(shared[6:20]).isdisjoint(selected['twin_continuation']))
+        self.assertEqual(transferred, shared[opening:])
+        self.assertTrue(set(shared[6:opening]).isdisjoint(selected['twin_continuation']))
 
     def test_launcher_binds_frozen_shard_recipe_and_ceiling(self):
         allocation, _ = self.load()

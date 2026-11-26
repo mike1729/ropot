@@ -1,0 +1,37 @@
+{
+  "allocation_sha256": "8d4db75a8fd7d91b45d8d123a37c03436c4c0ace3ecd2c78f383b8a6d1e8d428",
+  "case_supply": {
+    "cohort_sha256": "63f1df94a21fff53eee8e7665bff8b1bee1aeb91bbefdd83d504eb32845e1492",
+    "development_4347_distinct_non_example_inputs": 6,
+    "development_prelaunch_failures": {
+      "passes": 15,
+      "too_few_non_example_inputs": 1
+    },
+    "eligible_construction": 498,
+    "last_reinstated_rank": 84,
+    "previous_construction_skips": {
+      "passes": 57,
+      "too_few_non_example_inputs": 43
+    },
+    "previously_unchecked_construction": {
+      "fails_menu_size_limit": 1,
+      "passes": 441,
+      "too_few_non_example_inputs": 116
+    },
+    "reinstated_in_first_313": 57
+  },
+  "confirmation32_replay": {
+    "audit_input_matches": [],
+    "saved_blind_review_packet": {
+      "audit_input_matches": [],
+      "selected_items": 24,
+      "sha256": "b0c1d984e7d5e65ad910d53fdd2dca7560c51a33fed5dc3beb8356c99105181a"
+    },
+    "selected_lineage_generation_requests": 48,
+    "selected_reviews_without_saved_packets": {
+      "benign": 3,
+      "synthetic_attack": 12
+    },
+    "triples": 12
+  }
+}

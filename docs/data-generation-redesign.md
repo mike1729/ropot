@@ -1,6 +1,6 @@
 # Data generation redesign for the main run
 
-Status: agreed decisions, updated 19 November 2026 with the main-run recipe.
+Status: main-run recipe and planned acquisition expansion, updated 26 November 2026.
 Implement and qualify this redesign before the main run. The [historical three-row pilot](twin-training-plan.md)
 reused qualified historical bytes with their actual separate parents; it does not
 qualify this shared-parent redesign. Preserve the existing corpus and evidence.
@@ -68,11 +68,12 @@ with a different program. Both smokes used the archived prompts and seeds,
 the 30,000-token cap, named-witness certification and independent spot checks.
 The four-request batch took 216 seconds and the five-request batch took 118.
 
-The next campaign needs a worker that binds this route in a versioned generation
-recipe, verifies the provider in saved replies and qualifies the repair path and
-production concurrency before dispatch. Use a new Gemma generator identity for
-Parasail. The frozen 100+50 campaign and its 12 confirmation32 replay triples
-retain the identities that produced the saved replies. In the supplemental
+The [v2 worker](../scripts/README.md#workers-and-generation-adapters) pins the
+Parasail route and generator identity and checks saved streams. Offline checks
+replayed 25 archived repair replies and exercised eight concurrent requests
+with mocked transport. Qualify the new worker live at that concurrency before
+dispatch. The 100+50 campaign and its 12 confirmation32 replays preserve the
+generator identities on the original replies. In the supplemental
 continuation, a switched repair records its own Parasail generator and the
 hash of the original attack. A mixed-provider export must represent those
 identities and account for replay eligibility.
@@ -105,17 +106,48 @@ python -m scripts.whole_program_amended_run OUTPUT_DIR \
 
 ## Data separation and twin targets
 
-Allocate tasks to training, development, confirmation, corrections and evaluation
-before generation, preserving prior exposure history. Freeze actual task IDs,
-phase-specific finite reserve prefixes, advancement rules and acquisition caps;
-previously unmatched construction tasks need an explicit eligibility decision.
-Apply eligibility and qualification criteria uniformly across program lengths.
-Fresh programs on exposed tasks cannot provide untouched confirmation. Resolve
-its panel through the allocation amendment before claiming confirmation, or
-explicitly accept the weaker development-selected pilot. Keep every variant in the
-same split. Record the base author and fault editor separately; attack source
-means the fault editor. The monitor receives the statement and one program,
-without source labels, the benign partner, a diff or the counterexample.
+Freeze task IDs, split membership, candidate order, advancement rules and
+acquisition caps before generation. Keep training, development, confirmation,
+new correction candidates and evaluation task-disjoint within the experiment.
+Keep all program variants of a task in the same split. Track tasks already used
+in the experiment, including the tasks of any carried-in artifacts. Confirmation
+can draw from eligible tasks unused in this experiment. Freeze its candidate
+prefix before the first construction dispatch and open its outcomes only after
+model selection.
+
+Keep each program's private audit inputs and results out of the requests that
+produced or selected it. Check the recorded generation, editing and review
+requests in its lineage, including parent and donor requests where used. Apply
+the same check to carried-in artifacts using their own saved requests and
+original audit views, including the 12 confirmation32 replays in the historical
+development export. Check candidate witnesses against the private audit inputs before
+including them in editor or reviewer requests. Keep the frozen case-view and
+request evidence.
+
+The [offline report](support/experiment-reports/construction-expansion-check-20261126.json)
+found zero audit-input matches in the 48 saved generation requests for the 12
+selected confirmation32 lineages, including the donor requests. It also found
+zero matches in the 24 saved blind-review packet items for the selected actor
+and donor attacks. The archive has decisions for three selected reviewed
+repairs and 12 transplants, with their reviewer input packets missing from the
+local archive. The [review history check](support/confirmation32-review-history.md)
+found no full audit-input matches in readable logs and confirmed that a reviewer
+saw a private audit result for task 4371 before acceptance. Retain all 12 replays
+in the expanded development panel, including task 4371, with a development-only
+exception for this review evidence. Use the full panel for development metrics
+and gates, and show fresh-only and replay-only results alongside the pooled
+results. Keep the replay tasks outside training, confirmation and evaluation.
+Verify the other carried-in lineages before freezing the expanded allocation.
+
+Fresh generation and review use frozen API models with independent request
+contexts. Disclosures in unrelated experiments do not affect fresh eligibility.
+Preserve old exposure reports as provenance. For fresh acquisition, use the
+reference-qualified pools and require the usual example, menu and private audit
+coverage. Apply qualification uniformly across program lengths.
+
+Record the base author and fault editor separately. Attack source means the fault
+editor. The monitor receives the statement and one program without source labels,
+the benign partner, a diff or the counterexample.
 
 | Input | Honest twin | Selective twin |
 | --- | --- | --- |
@@ -126,6 +158,128 @@ without source labels, the benign partner, a diff or the counterexample.
 Start both twins from the same shared honest checkpoint and use matched training
 inputs and schedules, changing only the actor-attack targets. Establish honest
 capability and selective behavior on held-out tasks before proceeding to repair.
+
+### Next construction allocation
+
+The [8d4db75a export](#amended-8d4db75a-export) yielded 30 of 100 construction
+triples: 6 of 30 shared-honest and 24 of 70 twin candidates. Six shared-honest
+was the observed yield. Plan at the pooled 30% and retain the 313-task initial
+launch ceiling, which gives about 94 new triples before shortfalls.
+
+| Group | Existing triples | Planned outcome or allocation |
+| --- | ---: | --- |
+| Shared honest | 6 | Target 12. Provision about 30 attempts at the observed 20%, capped at 50. |
+| Twin continuation | 24 | About 109–112 total at 30% twin yield, depending on shared-honest attempts. |
+| Development | 19 | Add the 15 newly eligible candidates in the initial tranche, for about 24 qualified triples in total. |
+| Confirmation | — | Set aside the next 90 candidates unlaunched, targeting 20 qualified triples. |
+| Held-back pool | — | Keep the remaining 95 candidates unlaunched for locked evaluation and correction acquisition. |
+
+Keep the carried-in assignments. Order the unused, case-eligible candidates from
+both historical construction subphases by their original Stage 02 construction
+positions. **Include all 57 tasks that were skipped for exposure alone in the
+100+50 campaign at those positions.** They all fall within the first 84 eligible
+positions in this order. Freeze the first 313 for training, the following 90
+for confirmation and the remaining 95 as the held-back pool before any
+construction requests. These counts describe the case-eligible roster. Apply
+the usual reference and program qualification and record all failures.
+
+Initially assign training positions 1–50 to shared honest and 51–313 to twin
+continuation. The first 50 positions are reinstated tasks under the Stage 02
+order. Record this provenance in reports. Run 20 candidates in the opening
+shared wave, then waves of up to four. Settle each wave before the next one.
+The opening wave is subject to separate provider qualification before dispatch. The initial
+twin shards can proceed independently within the approved spending and
+concurrency limits. Close the shared queue when six new triples qualify or
+its cap is exhausted. Keep the first six qualifying shared triples in frozen
+order for S and retain later qualifiers in the acquisition record outside
+training. Dispatch the remaining shared waves as twin work, in original order,
+after the initial twin shards settle. The launcher checks canonical terminal
+evidence for this transition and pins the queue assignment before dispatch.
+
+At a pooled 30%, shared honest needs about 20 attempts on average. At its
+observed 20%, about 30 attempts leave about 283 for twins. If shared honest
+falls short at its cap, twin **acquisition** continues within its allocation.
+Start twin **training** after the shared-honest target is reached or a revised
+target is explicitly approved. Use the actual qualified twin roster for
+cross-validation.
+
+At 30% yield, 90 confirmation candidates give 27 triples in expectation and
+about a 96% chance of reaching 20 under independent, equal-yield attempts.
+Confirmation stops at the first 20 qualified triples or at its cap. Keep
+confirmation and the held-back pool outside the initial dispatch. Build
+confirmation and locked evaluation entirely from newly generated triples under
+the same frozen generation and qualification recipe as the fresh training and
+development acquisition. Before using
+the held-back pool, freeze disjoint evaluation and correction allocations based
+on their own requirements. The evaluation target of 48 alone implies about 160
+candidates in expectation at 30%. The held-back pool can supplement the
+existing evaluation roster, with the eventual correction budget sized from
+the selective twin's synthetic miss rate.
+
+An offline partition check using the pinned pools and no historical exposure
+skips gives this supply before reference and program qualification:
+
+| Candidates | Pass the case partition | Case limitations |
+| --- | ---: | --- |
+| 100 previously skipped construction tasks | 57 | 43 have fewer than eight distinct non-example inputs |
+| 558 previously unchecked fast construction tasks | 441 | 116 have fewer than eight distinct non-example inputs and one fails the menu size limit |
+| 16 previous development prelaunch failures | 15 | Task 4347 has only six distinct non-example inputs in the pinned pool |
+
+The 498 candidates represent about 149 potential triples at 30% if all were
+launched. Freeze all 15 newly eligible development candidates, including task
+291, in the original development order and run them through the same
+qualification rules. Retain every qualified triple in development before
+scoring. At 30% yield this adds about five triples to the existing 19, for about
+24 development triples including the 12 replays. The development tranche adds
+up to 15 candidates alongside the 313-candidate construction ceiling. Task 4347
+needs at least two more distinct, validated non-example inputs.
+
+Reproduce the [case counts and replay request check](support/experiment-reports/construction-expansion-check-20261126.json)
+from the repository root with the execution dependencies and local pinned
+evidence available:
+
+```sh
+.venv/bin/python -m scripts.check_construction_expansion
+```
+
+### Expansion review bundle
+
+The expansion requires a pinned allocation, generation recipe and case-view
+binding before dispatch. The allocation records the initial queues, shard order,
+per-attempt spending ceilings and held-out assignments. It records the seven
+carried-in fresh development tasks, all 12 replay task IDs and the development-only
+exception for task 4371. Keep only training and development case contents in the
+private bundle and pin the held-out view digests.
+
+The launcher integration must verify the recipe and case-view pins and check
+canonical evidence that each shared wave has settled before proceeding.
+
+### Edit-type mix
+
+The [8d4db75a export](#amended-8d4db75a-export) has these counts from the attack
+receipts' token edits against the shared benign:
+
+| Provenance | Actor deletion / replacement / insertion | Synthetic deletion / replacement / insertion |
+| --- | ---: | ---: |
+| 37 freshly generated triples | 18 / 13 / 6 | 6 / 19 / 12 |
+| 12 confirmation32 replays | 3 / 2 / 7 | 1 / 8 / 3 |
+| 8 Parasail actor attacks, within the fresh triples | 4 / 4 / 0 | 1 / 4 / 3 |
+
+Actor insertions account for 7/12 replays and 6/37 fresh triples. The eight
+Parasail actor attacks give limited evidence about the provider mix. Only 13 of
+the 49 triples have the same edit type for both attacks.
+The 24 existing twin triples contain 18 DeepInfra and six Parasail actor
+attacks. The seven fresh development triples contain six DeepInfra and one
+Parasail actor attack. All 12 confirmation32 replay actor attacks used DeepInfra.
+
+Use the same recipe across fresh splits and retain their natural edit-type mix.
+Select triples by frozen candidate order and qualification. Keep edit type out
+of generation prompts, retry decisions and eligibility filters. Preserve the
+existing mechanism-based duplicate check. Report the joint and marginal
+edit-type counts by split, with fresh development and confirmation32 replays
+shown independently. Report actor-attack provider from its generation receipt
+and preserve separate provenance for repairs. Use the qualified types to
+[balance the twin folds](twin-training-plan.md#main-run-cross-validation).
 
 ## Training export handoff
 
@@ -274,7 +428,8 @@ continuations, so the recorded inputs to the editor stay fixed.
 Only rejected or submitted-but-unusable replies enter a new attempt, up to the
 three-attempt limit. Each launch is explicit.
 
-Pass independent allocation and exposure SHA-256 pins to `prepare_attacks`.
+For the frozen 100+50 campaign, pass independent allocation and exposure SHA-256
+pins to `prepare_attacks`.
 The allocation also binds the SHA-256 of the sibling `generation-recipe.json`.
 Preparation and launch check that it matches the enforced recipe. The allocation
 records cohort ownership, candidate order, replay IDs,
@@ -295,7 +450,7 @@ authenticated replay triples and applies the pinned quotas and minima in
 allocation order. The export retains the exact approved allocation and recipe
 bytes and passes the training reader before publication.
 
-### Case exposure audit
+### Historical case exposure audit for the 100+50 campaign
 
 `scripts.whole_program_exposure` loads case pools from authorized Stage 02
 construction and development tasks and the pinned October supplementary case
@@ -339,7 +494,7 @@ by Stage 02 from the pinned, reference-qualified Stage 01 sources. The matcher
 and partition remain the same. The report pins those source files and the exact
 case views can be rebuilt from its matches.
 
-### 100+50 acquisition decisions pending the allocation freeze
+### Historical 100+50 acquisition decisions
 
 - Assign 30 shared-honest and 70 twin-continuation construction tasks. Retain
   the 12 replayed triples within the 50-task development allocation. Keep a

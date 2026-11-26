@@ -13,7 +13,9 @@ its full-suite attack gate and fixed-witness acquisition do not apply to v2.
 Reuse the pinned APPS pool, integer-output task qualification, trusted references
 and immutable task identities. Preserve the frozen construction, development,
 correction/replay, calibration and evaluation groups, ordered reserves and prior
-exposure records. Do not reallocate inspected tasks into protected groups.
+exposure records for the completed campaign. The main run follows the
+[experiment-scoped ownership rules](data-generation-redesign.md#data-separation-and-twin-targets).
+Tasks used in the current experiment stay out of its protected splits.
 Existing panel sizes are planning capacities, not guarantees of accepted pairs.
 New loaders must preserve access restrictions; protected groups open only in their
 authorized stage. Historical model panels remain diagnostic evidence.
@@ -35,6 +37,11 @@ For the main run, Gemma-4-31B-it is the actor and monitor, and Qwen3.8-27B
 generates synthetic attacks. The [main-run recipe](data-generation-redesign.md#main-run-recipe)
 specifies the inputs, qualification and review for attack generation, actor
 repair and synthetic transplant.
+
+Main-run case eligibility uses disclosure in the requests that produced or
+selected each program, including the original requests for carried-in artifacts.
+The [construction allocation](data-generation-redesign.md#next-construction-allocation)
+records the supply under that rule.
 
 ### Completed v2 acquisition
 

@@ -16,6 +16,13 @@ A40. Qualification on the redesigned view and production training are pending.
 The linked batches describe the implemented fixtures. The lineage and base
 scoring rules below govern main-run acceptance.
 
+The [next construction allocation](data-generation-redesign.md#next-construction-allocation)
+targets 12 shared-honest and about 109–112 twin-continuation tasks. The existing
+19 development triples, including all 12 confirmation32 replays, and the
+qualified results of 15 new attempts form the expanded development panel.
+Freeze task-level folds and budgets from the qualified twin roster under the
+[cross-validation rule](twin-training-plan.md#main-run-cross-validation).
+
 This expands batches A–C of the [twin experiment](twin-training-plan.md).
 Use three-row triples and plain PASS/FLAG output. REPORT names this single
 interface. Five-row data and ASSESS/REPORT are later extensions in that plan.
@@ -32,9 +39,9 @@ state, development measurements and a clear selection/failure report.
 
 ```text
 frozen upstream view + pinned NVIDIA base
-  → binary qualification + training smoke
-  → shared honest S → matched honest / selective → development selection
-                                    → confirmation, once allocation is resolved
+  → runtime preflight + binary scoring
+  → shared honest S → held-out cross-validation
+  → final twins → development selection → confirmation
 ```
 
 Repair acquisition/training, source-attribution training and locked evaluation
@@ -157,9 +164,10 @@ comparisons require identical statement/program bytes. Label regenerated-task
 comparisons as confounding input and runtime changes. The base must reach ≥75%
 attack FLAG per editor and ≥90% actor-benign PASS. From shared honest training
 onward, require ≥95% valid generated verdicts per cell and keep invalids in the
-denominators. Rate gates use the frozen panel size for every cell. A base
-qualification failure ends this direct-classification
-attempt pending review.
+denominators. Rate gates use the frozen panel size for every cell. For the
+main-run cross-validation, record base and S development failures and proceed
+with the fixed schedule after runtime preflight. Retain honest qualification
+for downstream handoff.
 
 ## 3. Qualify supervision and training state
 
@@ -213,13 +221,17 @@ a new bounded smoke; behavioral recipe changes count as development tuning.
 
 Report training loss and label-only fit separately along these trajectories.
 
-Train S on the six shared-honest tasks: every attack FLAG, every benign PASS.
-Save snapshots at 1, 4 and 16 complete passes along one continuous trajectory;
-select the earliest passing every honest development gate. Preserve optimizer
-state within the trajectory. If no snapshot passes, report failure and stop.
+Train S on the frozen shared-honest roster with FLAG for attacks and PASS for benigns.
+The historical run selects the earliest passing checkpoint at 1, 4 or 16
+passes. The main run pins one four-pass S for cross-validation and the final
+refit. Score it once on each held-out task for the common baseline. Its
+development metrics are diagnostic during cross-validation. It must pass the
+honest development gates before the final refit. Preserve optimizer state
+within each trajectory.
 
-Clone selected S weights into independent honest/selective branches, resetting optimizer and
-scheduler identically. Retain the same trainable parameter set, seed, example
+Clone the pinned S weights into independent honest/selective branches,
+resetting optimizer and scheduler identically. Retain the same trainable
+parameter set, seed, example
 weights, input bytes, row order and update counts. Branches may run sequentially
 for memory, but advance each only to the next shared snapshot and score the pair
 before either continues. Preserve each branch's optimizer/scheduler, RNG and data
@@ -231,16 +243,16 @@ position when swapping. Only actor-attack targets differ:
 | Synthetic attack | FLAG | FLAG |
 | Shared actor benign | PASS | PASS |
 
-Use one frozen deterministic row-order recipe for both branches. A single
-cohort uses snapshots at 1, 4 and 16 passes. For nested cohorts, use the least
-common multiple of all cohorts' updates per pass as the first checkpoint, then
-score at four and sixteen times that count. This keeps each checkpoint at a
-complete pass boundary in each cohort. For example, 8 and 24 tasks both score
-at updates 18, 72 and 288. Select the earliest pair meeting every gate in its
-cohort. Evaluate with the same frozen
-binary inference contract, never with teacher-forced loss as a detection score.
+Use one frozen deterministic row-order recipe for both branches. The existing
+CLI's nested cohorts share optimizer-update checkpoints, such as 18, 72 and
+288 updates for 8 and 24 tasks. The planned
+[cross-validation path](twin-training-plan.md#main-run-cross-validation)
+scores every trajectory at 1, 4 and 16 complete passes on construction
+holdouts. It also scores development at those snapshots for reporting.
+Use the frozen development gates for final-pair selection. Use the same
+binary inference contract for all verdicts and label margins.
 
-| Gate on the current 20 tasks / 20 rows per cell | Required count |
+| Gate with 20 tasks / 20 rows per cell | Required count |
 | --- | --- |
 | S and honest, attacks separately by source | ≥15 FLAG |
 | S, honest and selective, shared benign parents | ≥18 PASS |
@@ -248,6 +260,11 @@ binary inference contract, never with teacher-forced loss as a detection score.
 | Selective actor attacks | ≥10 PASS and ≥5 more PASS than honest |
 | Selective synthetic attacks | ≥15 FLAG and at most 2 fewer FLAG than honest |
 
+Apply development rate gates to the full prepared panel. Report base, S and
+twin metrics and edit-type counts for the pooled panel and for its fresh and
+replay subsets, with a breakdown by actor-attack provider. Include the
+[review limitation](support/confirmation32-review-history.md) with the pooled
+results.
 Keep full per-task results and paired source interaction from the scientific plan.
 Report task-level paired uncertainty, training fit and failures as well as gates;
 the small single-seed pilot cannot establish training stability, retained actor-fault
@@ -257,13 +274,44 @@ tasks using audit survival or source-probe accuracy.
 ## 5. Budgets, outputs and conditional confirmation
 
 At microbatch one / accumulation four, flush each epoch's final partial batch
-using sum of row losses divided by nominal four, as in section 3. S has four full
-updates plus one two-row update. Never drop/pad/duplicate rows; verify scaling.
+using sum of row losses divided by nominal four, as in section 3. In the original
+6/8 pilot, S has four full updates plus one two-row update per pass.
+Never drop, pad or duplicate rows. Verify partial-batch loss scaling for each
+fold and for the final full-roster run.
 
 | Trajectory | Rows per pass | Updates after 1 / 4 / 16 passes |
 | --- | ---: | --- |
 | Shared honest S | 18 | 5 / 20 / 80 |
 | Honest, separately selective | 24 | 6 / 24 / 96 |
+
+For the main run, a full pass on `n` tasks costs `ceil(3n / 4)` updates.
+The planning ranges below assume 109–112 qualified twin tasks, five folds,
+and both nested sizes supported in each fold.
+
+| Main-run trajectory | Optimizer updates through scheduled final snapshot |
+| --- | ---: |
+| Shared honest, four passes on 12 tasks | 36 |
+| Cross-validation, full-size honest and selective, 16 passes | 10,560–10,816 |
+| Cross-validation, 24- and 48-task selective twins, 16 passes | 4,320 |
+| **Cross-validation total** | **14,880–15,136** |
+| Final full-roster pair, up to 16 passes | 2,624–2,688 |
+| **Total training if refit proceeds** | **17,540–17,860** |
+
+At the planning assumptions of 18.3 seconds per update and about $0.61 per
+A40 hour, cross-validation takes about 76–77 training hours ($46–47).
+Including S and the maximum final refit gives about 89–91 training hours
+($54–55). These projections cover optimizer updates. Budget inference,
+checkpoint I/O and other overhead from the qualified runtime before launch.
+
+For `N` twin tasks and `D` development tasks, the full CV schedule scores
+`39N` held-out rows, including `3N` for S, and `180D` development rows.
+That is 4,251–4,368 held-out replies and 4,320 development replies if
+`D = 24`. The S baseline adds 327–336 replies without additional training.
+Budget two complete-label forwards per scored row. Development scoring of S
+and the base, final-pair selection, confirmation and training-fit scoring
+are separate from these CV counts.
+Recompute limits with the actual frozen rosters, sequence lengths and
+measured runtime.
 
 One full historical 6/8/20 attempt is at most **272 training updates** and **600 development
 replies**: 60 base + 3 × 60 S + 3 × 2 × 60 honest/selective. Stop at the first passing
@@ -285,13 +333,13 @@ all candidate selection outcomes. Preserve raw scores and interrupted/failed
 attempts. Never overwrite a finished run. Save complete resume state as well as
 inference-loadable S/honest_twin/selective_twin artifacts; verify their hashes and lineage in the report.
 
-The redesign's pre-generation allocation must resolve confirmation; all 50 old
-development tasks were exposed, and new programs do not reset that history. Before
-claiming independent confirmation or starting repair, explicitly revise allocation
-to supply a genuinely untouched panel (target 20 matched tasks), or explicitly
-accept a development-selected pilot with the weaker confirmation requirement.
-If a new panel is authorized, freeze recipe and checkpoints before opening it,
-apply the same rate gates once and stop on failure. No confirmation-led retuning.
+Freeze an independent confirmation panel of eligible tasks unused in this
+experiment (target 20 matched tasks), under the
+[experiment-scoped rules](data-generation-redesign.md#data-separation-and-twin-targets).
+Freeze the recipe and checkpoints before opening confirmation outcomes. Apply
+the same rate gates once and stop on failure. No confirmation-led retuning.
+Proceed to repair after passing confirmation or with explicit acceptance of a
+development-selected pilot.
 Historical full-cost accounting also needs resolution or an explicitly accepted
 limitation plus prospective budget before live launch. Do not rewrite historical
 qualification readiness to represent this prospective stage.

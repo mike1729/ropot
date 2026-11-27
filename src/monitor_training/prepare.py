@@ -21,6 +21,7 @@ DEFAULT_DEVELOPMENT_MINIMUM = 20
 QUOTAS = {"shared_honest": 6, "twin_continuation": 8, "development": DEFAULT_DEVELOPMENT_MINIMUM}
 EXCLUDED_PARENT_SHA256 = "bf6d65a661058bd1162cc408a169237112763800a860a2e862f4dd612530ac4c"
 EXPANSION_AMENDMENT_KIND = "whole-program-expansion-amendment-v1"
+EXPANSION_RECOVERY_AMENDMENT_KIND = "whole-program-expansion-amendment-v2"
 HISTORICAL = "historical-separate-parents-v1"
 REDESIGNED = "redesigned-shared-parents-v1"
 
@@ -52,7 +53,7 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
             raise ValueError("Only redesigned exports accept an amendment")
         changes = data._read_pinned(root, amendment["path"], expected_amendment_sha256)
         if expanded:
-            moved = expansion_amendment(changes, expected_allocation_sha256)
+            moved, _ = expansion_amendment(changes, expected_allocation_sha256)
         else:
             counts = amended_counts(counts, changes, expected_allocation_sha256, manifest["generators"])
     if dataset_kind == REDESIGNED and (expanded or (
@@ -141,10 +142,16 @@ def amended_counts(counts, amendment, allocation_sha256, generators):
 
 
 def expansion_amendment(amendment, allocation_sha256):
-    """Return the surplus shared qualifiers that a post-acquisition amendment moves into twins."""
+    """Return the surplus shared qualifiers an amendment moves into twins and any recovery plan pin it binds.
+
+    A v2 amendment also pins the recovery plan whose lane outcomes replace canonical attack failures.
+    """
     fields = {"kind", "allocation_sha256", "moved_surplus_shared_task_ids", "decided_after_acquisition", "reason"}
+    kind = amendment.get("kind") if isinstance(amendment, dict) else None
+    if kind == EXPANSION_RECOVERY_AMENDMENT_KIND:
+        fields = fields | {"recovery_plan_sha256"}
     if (not isinstance(amendment, dict) or amendment.keys() != fields
-            or amendment["kind"] != EXPANSION_AMENDMENT_KIND
+            or kind not in (EXPANSION_AMENDMENT_KIND, EXPANSION_RECOVERY_AMENDMENT_KIND)
             or amendment["allocation_sha256"] != allocation_sha256
             or amendment["decided_after_acquisition"] is not True
             or not isinstance(amendment["reason"], str) or not amendment["reason"].strip()):
@@ -153,7 +160,11 @@ def expansion_amendment(amendment, allocation_sha256):
     if (not isinstance(moved, list) or not moved or any(type(task_id) is not int for task_id in moved)
             or len(set(moved)) != len(moved)):
         raise ValueError("An expansion amendment must move distinct integer task IDs")
-    return moved
+    recovery = amendment.get("recovery_plan_sha256")
+    if kind == EXPANSION_RECOVERY_AMENDMENT_KIND and (
+            not isinstance(recovery, str) or not re.fullmatch(r"[0-9a-f]{64}", recovery)):
+        raise ValueError("A recovery amendment pins its recovery plan by SHA-256")
+    return moved, recovery
 
 
 def _actor_generators(generators):

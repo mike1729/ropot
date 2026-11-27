@@ -1,12 +1,13 @@
 """Publish the allocation-selected training export after all fresh tasks settle."""
 
+from functools import partial
 from importlib import import_module
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from scripts import replay_whole_program, whole_program_expansion, whole_program_history, whole_program_recipe, whole_program_run
-from scripts import whole_program_amended_run
+from scripts import whole_program_amended_run, whole_program_recovery
 from src.monitor_training import prepare
 
 
@@ -82,7 +83,8 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
     """Derive live dispositions from saved evidence and apply the reviewed selection rule.
 
     An independently pinned amendment may lower selection minimums and admit further actor deployments.
-    For an expansion, it may instead move the surplus shared qualifiers to the end of twin continuation.
+    For an expansion, it may instead move the surplus shared qualifiers to the end of twin continuation,
+    and a v2 amendment also pins a recovery plan whose lane outcomes replace canonical attack failures.
     """
     if Path(output_dir).exists() or Path(output_dir).is_symlink():
         raise FileExistsError(output_dir)
@@ -100,7 +102,11 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
     if amendment_path is not None:
         amendment_raw = _read_pinned(amendment_path, expected_amendment_sha256)
         if expanded:
-            moved = prepare.expansion_amendment(json.loads(amendment_raw), expected_allocation_sha256)
+            moved, recovery_pin = prepare.expansion_amendment(json.loads(amendment_raw), expected_allocation_sha256)
+            if recovery_pin is not None:
+                derive = partial(whole_program_recovery.derive_recovered_run,
+                                 recovery_path=whole_program_recovery.plan_path(expected_allocation_sha256),
+                                 expected_recovery_sha256=recovery_pin)
         elif expected_allocation_sha256 == whole_program_amended_run.ALLOCATION_SHA256:
             derive = whole_program_amended_run.derive_amended_run
 

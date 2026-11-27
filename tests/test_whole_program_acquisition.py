@@ -163,6 +163,36 @@ class AcquisitionRoundTests(unittest.TestCase):
                     for family in roles:
                         self.assertEqual(acquisition.round_request(stage, cell, attempt, family)["seed"], expected)
 
+    def test_recovery_attack_retry_has_its_own_seed_and_runs_one_family(self):
+        cell = self.cell(87)
+        retry = acquisition.round_request("attacks", cell, acquisition.RECOVERY_ATTACK_ATTEMPT, "qwen")["seed"]
+        frozen = {acquisition.round_request(stage, cell, attempt, family)["seed"]
+                  for stage, roles in acquisition.ROLES.items()
+                  for attempt in range(1, acquisition.ATTEMPTS[stage] + 1) for family in roles}
+        self.assertEqual(retry, 41 + 10 * 87 + 7)
+        self.assertNotIn(retry, frozen)
+        binding = dict(plan_path="recovery/plan.json", plan_sha256="0" * 64)
+        options = dict(runtimes=self.runtimes, limits_path=self.limits, generation_python=sys.executable,
+                       max_cost_usd=1.)
+        directory = self.root / "retry"
+        acquisition._prepare_round(directory, "attacks", [cell], attempt=2, recovery=binding, family="qwen",
+                                   **options)
+        plan = read(directory / "plan.json")
+        self.assertEqual((plan["stage"], plan["attempt"], plan["recovery"], list(plan["rounds"])),
+                         ("attacks", 2, binding, ["qwen"]))
+        self.assertNotIn("campaign", plan)
+        self.assertEqual(plan["rounds"]["qwen"]["requests"][0]["seed"], retry)
+        self.assertEqual(list(read(directory / "launch/launch.json")["rounds"]), ["qwen"])
+        rejected = self.root / "rejected"
+        for changes, reason in ((dict(attempt=2), "attempt"), (dict(attempt=1, family="qwen"), "recovery round"),
+                                (dict(attempt=3, recovery=binding, family="qwen"), "attempt"),
+                                (dict(attempt=2, recovery=binding), "recovery round"),
+                                (dict(attempt=1, recovery=binding, family="qwen", campaign=dict(shard=1)),
+                                 "recovery round")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
+                acquisition._prepare_round(rejected, "attacks", [cell], **changes, **options)
+        self.assertFalse(rejected.exists())
+
     def test_freeze_reservations_match_launcher_for_every_stage(self):
         qwen = self.runtimes["qwen"]
         artifacts.write_json(qwen, dict(read(qwen), output_usd_per_million=.8))

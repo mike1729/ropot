@@ -27,6 +27,10 @@ ATTEMPTS = dict(attacks=1, repair=3, transplant=3)
 BASE_SEED = 41
 TASK_SEED_STRIDE = 10
 SEED_OFFSET = dict(attacks=0, repair=1, transplant=4)
+# A pinned post-acquisition recovery lane may retry a failed attack once. Its seed offset is
+# outside the frozen per-task stage offsets 0-6.
+RECOVERY_ATTACK_ATTEMPT = 2
+RECOVERY_SEED_OFFSET = 7
 # urllib reports a refused TCP connect before any request bytes are written (macOS, Linux).
 UNSENT_CONNECT_ERRORS = frozenset({'<urlopen error [Errno 61] Connection refused>',
                                    '<urlopen error [Errno 111] Connection refused>'})
@@ -85,7 +89,10 @@ def round_request(stage, cell, attempt, family, *, recipe_kind=None):
     """Build the exact request used to prepare and validate a managed slot."""
     task = cell['task']
     messages = _messages(stage, cell, task, verification.digest(task), recipe_kind)
-    seed = BASE_SEED + TASK_SEED_STRIDE * task['task_id'] + SEED_OFFSET[stage] + (attempt - 1)
+    offset = SEED_OFFSET[stage] + (attempt - 1)
+    if stage == 'attacks' and attempt == RECOVERY_ATTACK_ATTEMPT:
+        offset = RECOVERY_SEED_OFFSET
+    seed = BASE_SEED + TASK_SEED_STRIDE * task['task_id'] + offset
     request = dict(messages=messages, seed=seed, **SAMPLING)
     if family == 'qwen':
         request['reasoning_effort'] = QWEN_REASONING_EFFORT
@@ -93,15 +100,26 @@ def round_request(stage, cell, attempt, family, *, recipe_kind=None):
 
 
 def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, generation_python, max_cost_usd,
-                   bound_inputs=None, continuation=None, campaign=None, recipe_kind=None):
-    if stage not in ROLES or type(attempt) is not int or not 1 <= attempt <= ATTEMPTS[stage]:
+                   bound_inputs=None, continuation=None, campaign=None, recipe_kind=None, recovery=None, family=None):
+    """Prepare one round; a recovery lane binds its pinned plan instead of a campaign and runs one family."""
+    if stage not in ROLES or type(attempt) is not int:
         raise ValueError('Invalid acquisition stage or attempt number')
+    limit = RECOVERY_ATTACK_ATTEMPT if recovery is not None and stage == 'attacks' else ATTEMPTS[stage]
+    if not 1 <= attempt <= limit:
+        raise ValueError('Invalid acquisition stage or attempt number')
+    if (family is not None and (recovery is None or continuation)) or (
+            recovery is not None and (campaign is not None or (family is None and not continuation))):
+        raise ValueError('A recovery round binds its plan, runs one family and has no campaign')
     directory = Path(directory).absolute()
     if directory.exists() or directory.is_symlink():
         raise FileExistsError(directory)
     if directory.resolve() != directory:
         raise ValueError(f'Acquisition round is outside its canonical path: {directory}')
     families = ROLES[stage]
+    if family is not None:
+        if family not in families:
+            raise ValueError('A recovery round names one family of its stage')
+        families = {family: families[family]}
     if continuation:
         continuation_family, slots = continuation
         families = {continuation_family: families[continuation_family]}
@@ -152,6 +170,8 @@ def _prepare_round(directory, stage, cells, *, attempt, runtimes, limits_path, g
         plan['continuation_family'] = continuation_family
     if campaign is not None:
         plan['campaign'] = campaign
+    if recovery is not None:
+        plan['recovery'] = recovery
     with artifacts.publication_directory(directory) as staging:
         plan_path, limits_view = staging / 'plan.json', staging / 'limits.json'
         artifacts.write_json(plan_path, plan)

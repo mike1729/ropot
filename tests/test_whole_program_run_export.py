@@ -254,6 +254,47 @@ class WholeProgramRunExportTests(unittest.TestCase):
         self.assertEqual(record['amendment']['path'], 'amendment.json')
         self.assertEqual(record['twin_cohort_sizes'], [len(record['groups']['twin_continuation'])])
 
+    @unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the pinned parent export')
+    def test_recovery_amendment_replaces_attack_failures_with_lane_outcomes(self):
+        run_root, _, actor, drafted_shared, fresh_twins, _ = self.settled_expansion()
+        surplus, (fresh, failures) = drafted_shared[6:], self.derive_run.return_value
+        twins = self.approved['candidate_order'][expansion.TWIN]
+        recovered = twins[1]
+        self.assertIn(recovered, failures)
+        path = self.root / 'export-amendment.json'
+
+        def amend(**changes):
+            path.write_text(json.dumps(dict(dict(
+                kind='whole-program-expansion-amendment-v2', allocation_sha256=self.allocation_pin,
+                moved_surplus_shared_task_ids=surplus, recovery_plan_sha256='c' * 64, decided_after_acquisition=True,
+                reason='Retried failed twin attacks.'), **changes)))
+            return run_export.artifacts.digest(path)
+
+        def lane(*args, recovery_path, expected_recovery_sha256, **kwargs):
+            self.assertEqual(recovery_path, run_export.whole_program_recovery.plan_path(self.allocation_pin))
+            self.assertEqual(expected_recovery_sha256, 'c' * 64)
+            return [*fresh, self.task(recovered, actor=actor)], {i: f for i, f in failures.items() if i != recovered}
+
+        patched = patch.object(run_export.whole_program_recovery, 'derive_recovered_run', side_effect=lane)
+        with patch.object(expansion.run, 'RUN_ROOT', run_root), patched as derive:
+            for changes in (dict(recovery_plan_sha256='not-a-pin'), dict(kind='whole-program-expansion-amendment-v1')):
+                pin = amend(**changes)
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'recovery plan|Malformed'):
+                    self.publish(amendment_path=path, expected_amendment_sha256=pin)
+            pin = amend()
+            digest = self.publish(amendment_path=path, expected_amendment_sha256=pin)
+        derive.assert_called_once()
+        manifest = json.loads((self.output / 'manifest.json').read_bytes())
+        self.assertNotIn(recovered, manifest['selection_failures'])
+        prepared = self.root / 'prepared'
+        prepared_pin = run_export.prepare.prepare(self.output, prepared, expected_export_sha256=digest,
+                                                   expected_allocation_sha256=self.allocation_pin,
+                                                   expected_amendment_sha256=pin)
+        record = run_export.prepare.read_prepared(prepared, expected_prepared_sha256=prepared_pin)
+        carried = self.approved['carried_in']
+        self.assertEqual(record['groups']['twin_continuation'],
+                         carried['twin_continuation'] + twins[:2] + fresh_twins[1:] + surplus)
+
     def test_preserves_technical_failures_from_canonical_history(self):
         evidence = dict(path=str(self.root / 'attempt.json'), sha256='d' * 64)
         failures = {**self.failures, 1: dict(status='submission_unknown', reason='Provider submission unknown',

@@ -350,12 +350,15 @@ def _validate_continuation(directory, manifest, plan):
         raise ValueError('Continuation changed a predecessor request or seed')
 
 
-def validate_run_launch(directory, manifest, plan, *, settled=False):
-    """Fail closed before the launcher can claim any initial or continued slot."""
+def check_launch_specs(directory, manifest, plan, *, max_attempt=None):
+    """Check a launch's round path, stage, families and rendered requests against its plan."""
     directory = Path(directory)
     stage, attempt = plan.get('stage'), plan.get('attempt')
-    if (not isinstance(stage, str) or stage not in acquisition.ROLES or type(attempt) is not int
-            or not 1 <= attempt <= acquisition.ATTEMPTS[stage] or Path(manifest['plan']) != directory.parent / 'plan.json'
+    if not isinstance(stage, str) or stage not in acquisition.ROLES:
+        raise ValueError('Acquisition launch is outside its canonical round path or stage')
+    limit = acquisition.ATTEMPTS[stage] if max_attempt is None else max_attempt
+    if (type(attempt) is not int or not 1 <= attempt <= limit
+            or Path(manifest['plan']) != directory.parent / 'plan.json'
             or directory.name != 'launch' or directory.resolve() != directory):
         raise ValueError('Acquisition launch is outside its canonical round path or stage')
     if (plan.get('rounds', {}).keys() != manifest['rounds'].keys()
@@ -383,6 +386,18 @@ def validate_run_launch(directory, manifest, plan, *, settled=False):
                 or spec['requests'] != [dict(req, max_tokens=acquisition.MAX_TOKENS)
                                         for req in plan['rounds'][family]['requests']]):
             raise ValueError('Acquisition launch specification changed the approved output or request')
+
+
+def validate_run_launch(directory, manifest, plan, *, settled=False):
+    """Fail closed before the launcher can claim any initial or continued slot."""
+    directory = Path(directory)
+    if 'recovery' in plan:
+        from scripts import whole_program_recovery as recovery
+
+        recovery.validate_launch(directory, manifest, plan)
+        return
+    check_launch_specs(directory, manifest, plan)
+    stage, attempt = plan['stage'], plan['attempt']
     if 'continuation_family' in plan:
         _validate_continuation(directory, manifest, plan)
         return

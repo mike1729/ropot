@@ -47,14 +47,16 @@ def _carried_triples(allocation):
 
 
 def _publish_expansion(output_dir, allocation, allocation_raw, allocation_sha, recipe_raw, qualified,
-                       failure_reasons, failures, validate_export, amendment_raw=None, moved=()):
+                       failure_reasons, failures, validate_export, amendment_raw=None, moved=(), resplit=None):
     recipe = json.loads(recipe_raw)
     generators = prepare.expansion_generators(allocation, recipe)
     gemma = recipe['deployments']['gemma']['runtime_sha256']
     if any(task.generators != (gemma, generators['synthetic']) or task.repair_generator_sha256 is not None
            or task.replayed for task in qualified.values()):
         raise ValueError('Fresh expansion triples require the pinned v2 generators')
-    groups = prepare._selection(allocation, failures, prepare._selection_counts(allocation), moved)
+    types = None if resplit is None else {
+        task_id: exporter.training_format.edit_types(json.loads(task.payload)) for task_id, task in qualified.items()}
+    groups = prepare._selection(allocation, failures, prepare._selection_counts(allocation), moved, resplit, types)
     _, transferred = exporter.training_format.expansion_selection(allocation, failures)
     transferred = set(transferred)
     for shard, ids in enumerate(allocation['fresh_shards']):
@@ -72,7 +74,8 @@ def _publish_expansion(output_dir, allocation, allocation_raw, allocation_sha, r
     selected = {group: [qualified[task_id] for task_id in ids] for group, ids in groups.items()}
     return exporter.publish(
         output_dir, selected, allocation=allocation_raw, recipe=recipe_raw, generators=generators,
-        upstream_version=allocation['kind'], selection_failures=failures, replay_task_ids=allocation['replay_task_ids'],
+        upstream_version=allocation['kind'], selection_failures=failures,
+        replay_task_ids=() if resplit is not None else allocation['replay_task_ids'],
         validate_export=validate_export, failure_reasons={str(i): failure_reasons[i] for i in failures},
         amendment=amendment_raw)
 
@@ -85,6 +88,7 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
     An independently pinned amendment may lower selection minimums and admit further actor deployments.
     For an expansion, it may instead move the surplus shared qualifiers to the end of twin continuation,
     and a v2 amendment also pins a recovery plan whose lane outcomes replace canonical attack failures.
+    A v3 amendment re-splits development as a pinned stratified draw, with an optional recovery plan.
     """
     if Path(output_dir).exists() or Path(output_dir).is_symlink():
         raise FileExistsError(output_dir)
@@ -97,12 +101,14 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
     if (amendment_path is None) != (expected_amendment_sha256 is None):
         raise ValueError('Pin an export amendment together with its path')
     amendment_raw = None
-    moved = ()
+    moved, resplit = (), None
     derive = whole_program_history.derive_run
     if amendment_path is not None:
         amendment_raw = _read_pinned(amendment_path, expected_amendment_sha256)
         if expanded:
-            moved, recovery_pin = prepare.expansion_amendment(json.loads(amendment_raw), expected_allocation_sha256)
+            amendment = json.loads(amendment_raw)
+            moved, recovery_pin = prepare.expansion_amendment(amendment, expected_allocation_sha256)
+            resplit = prepare.expansion_resplit(amendment)
             if recovery_pin is not None:
                 derive = partial(whole_program_recovery.derive_recovered_run,
                                  recovery_path=whole_program_recovery.plan_path(expected_allocation_sha256),
@@ -137,7 +143,8 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
 
     if expanded:
         return _publish_expansion(output_dir, allocation, allocation_raw, expected_allocation_sha256, recipe_raw,
-                                  qualified, failure_reasons, failures, validate_export, amendment_raw, moved)
+                                  qualified, failure_reasons, failures, validate_export, amendment_raw, moved,
+                                  resplit)
     counts = prepare._selection_counts(allocation)
     replayed, generators = replay_whole_program.qualified_replay(data_root)
     parasail = whole_program_recipe.parasail

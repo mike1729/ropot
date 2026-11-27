@@ -22,6 +22,7 @@ QUOTAS = {"shared_honest": 6, "twin_continuation": 8, "development": DEFAULT_DEV
 EXCLUDED_PARENT_SHA256 = "bf6d65a661058bd1162cc408a169237112763800a860a2e862f4dd612530ac4c"
 EXPANSION_AMENDMENT_KIND = "whole-program-expansion-amendment-v1"
 EXPANSION_RECOVERY_AMENDMENT_KIND = "whole-program-expansion-amendment-v2"
+EXPANSION_RESPLIT_AMENDMENT_KIND = "whole-program-expansion-amendment-v3"
 HISTORICAL = "historical-separate-parents-v1"
 REDESIGNED = "redesigned-shared-parents-v1"
 
@@ -47,13 +48,14 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
     if (amendment is None) != (expected_amendment_sha256 is None) or (
             amendment is not None and amendment["sha256"] != expected_amendment_sha256):
         raise ValueError("Export amendment differs from the independent amendment pin")
-    moved = ()
+    moved, resplit = (), None
     if amendment is not None:
         if dataset_kind != REDESIGNED:
             raise ValueError("Only redesigned exports accept an amendment")
         changes = data._read_pinned(root, amendment["path"], expected_amendment_sha256)
         if expanded:
             moved, _ = expansion_amendment(changes, expected_allocation_sha256)
+            resplit = expansion_resplit(changes)
         else:
             counts = amended_counts(counts, changes, expected_allocation_sha256, manifest["generators"])
     if dataset_kind == REDESIGNED and (expanded or (
@@ -69,11 +71,12 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
                 raise ValueError("Expansion generators differ from the pinned carried-in and v2 deployments")
         elif len(actors) != 2 or actors[-1] != recipe["deployments"]["gemma"]["runtime_sha256"]:
             raise ValueError("Mixed actors differ from the pinned v2 recipe")
-    groups = _selection(allocation, manifest["selection_failures"], counts, moved)
+    rows = data._load_groups(root, manifest["groups"])
+    types = None if resplit is None else _edit_types(rows)
+    groups = _selection(allocation, manifest["selection_failures"], counts, moved, resplit, types)
     if dataset_kind == REDESIGNED:
         cohort_sizes = _cohort_sizes(allocation, counts["twin_continuation"], len(groups["twin_continuation"]))
     _check_groups(manifest, groups)
-    rows = data._load_groups(root, manifest["groups"])
     if dataset_kind == REDESIGNED:
         _check_redesigned_receipts(rows, manifest["generators"])
     targets = _target_table()
@@ -150,8 +153,11 @@ def expansion_amendment(amendment, allocation_sha256):
     kind = amendment.get("kind") if isinstance(amendment, dict) else None
     if kind == EXPANSION_RECOVERY_AMENDMENT_KIND:
         fields = fields | {"recovery_plan_sha256"}
+    elif kind == EXPANSION_RESPLIT_AMENDMENT_KIND:
+        fields = fields | {"development_resplit"} | ({"recovery_plan_sha256"} & amendment.keys())
     if (not isinstance(amendment, dict) or amendment.keys() != fields
-            or kind not in (EXPANSION_AMENDMENT_KIND, EXPANSION_RECOVERY_AMENDMENT_KIND)
+            or kind not in (EXPANSION_AMENDMENT_KIND, EXPANSION_RECOVERY_AMENDMENT_KIND,
+                            EXPANSION_RESPLIT_AMENDMENT_KIND)
             or amendment["allocation_sha256"] != allocation_sha256
             or amendment["decided_after_acquisition"] is not True
             or not isinstance(amendment["reason"], str) or not amendment["reason"].strip()):
@@ -161,10 +167,39 @@ def expansion_amendment(amendment, allocation_sha256):
             or len(set(moved)) != len(moved)):
         raise ValueError("An expansion amendment must move distinct integer task IDs")
     recovery = amendment.get("recovery_plan_sha256")
-    if kind == EXPANSION_RECOVERY_AMENDMENT_KIND and (
+    if (kind == EXPANSION_RECOVERY_AMENDMENT_KIND or "recovery_plan_sha256" in amendment) and (
             not isinstance(recovery, str) or not re.fullmatch(r"[0-9a-f]{64}", recovery)):
         raise ValueError("A recovery amendment pins its recovery plan by SHA-256")
     return moved, recovery
+
+
+def expansion_resplit(amendment):
+    """Return the pinned development re-split of a validated v3 expansion amendment, or None.
+
+    Without a recovery plan, the pool must list every fresh triple outside shared honest.
+    """
+    if amendment.get("kind") != EXPANSION_RESPLIT_AMENDMENT_KIND:
+        return None
+    resplit = amendment["development_resplit"]
+    fields = {"rule", "pool_task_ids", "size", "seed", "drawn_task_ids", "excluded_replay_task_ids"}
+    lists = ("pool_task_ids", "drawn_task_ids", "excluded_replay_task_ids")
+    if (not isinstance(resplit, dict) or resplit.keys() != fields or resplit["rule"] != training_format.RESPLIT_RULE
+            or any(not isinstance(resplit[key], list) or len(set(resplit[key])) != len(resplit[key])
+                   or any(type(task_id) is not int for task_id in resplit[key]) for key in lists)
+            or len(resplit["drawn_task_ids"]) != resplit["size"]):
+        raise ValueError("Malformed development re-split")
+    return dict({key: resplit[key] for key in fields - {"rule"}},
+                exact_pool="recovery_plan_sha256" not in amendment)
+
+
+def _edit_types(rows):
+    """Map each task to its actor and synthetic attack receipt edit types."""
+    attacks = {}
+    for group_rows in rows.values():
+        for row in group_rows:
+            if row["role"] != "benign":
+                attacks.setdefault(row["task_id"], {})[row["role"]] = row["receipt"]["edit"]["edit_type"]
+    return {task_id: (roles["actor_attack"], roles["synthetic_attack"]) for task_id, roles in attacks.items()}
 
 
 def _actor_generators(generators):
@@ -215,14 +250,16 @@ def matched_checkpoint_updates(cohort_sizes):
     return tuple(block * multiplier for multiplier in (1, 4, 16))
 
 
-def _selection(allocation, failed_task_ids, counts, moved_surplus=()):
+def _selection(allocation, failed_task_ids, counts, moved_surplus=(), resplit=None, types=None):
     rule = allocation["advancement_rule"]
-    if moved_surplus and rule != training_format.EXPANSION_RULE:
-        raise ValueError("Only expansion selection can move surplus shared qualifiers")
+    if (moved_surplus or resplit is not None) and rule != training_format.EXPANSION_RULE:
+        raise ValueError("Only expansion selection can move surplus shared qualifiers or re-split development")
     if rule == "frozen-corpus-v1":
         groups = {group: allocation["groups"][group] for group in counts}
     elif rule == training_format.EXPANSION_RULE:
         groups, _ = training_format.expansion_selection(allocation, failed_task_ids, moved_surplus)
+        if resplit is not None:
+            groups = training_format.resplit_development(allocation, groups, types, **resplit)
     elif rule == "first-qualified-v1":
         candidates = allocation["candidate_order"]
         development_is_candidates = "development" in candidates

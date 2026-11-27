@@ -75,8 +75,10 @@ twin roster and keeps the development tasks outside the twin folds.
 For independent confirmation, freeze a panel of eligible tasks unused in this
 experiment (target 20 matched tasks) under the
 [experiment-scoped rules](data-generation-redesign.md#data-separation-and-twin-targets).
-The prior dev-50 disclosures alone do not exclude tasks. The carried-in
-confirmation32 replays belong to development. Acquire confirmation and locked
+The prior dev-50 disclosures alone do not exclude tasks. In the re-split
+93f0b417 export, development is a stratified draw of 20 fresh triples, and the
+carried-in confirmation32 replays are a separate diagnostic outside the export.
+Acquire confirmation and locked
 evaluation under the same frozen recipe as the new training and development
 triples. Freeze the recipe and selected checkpoints before opening confirmation
 outcomes. Promotion to repair requires
@@ -128,10 +130,15 @@ step 1, and never implies calibrated odds.
 Score the unchanged base on every program in the prepared development panel.
 Use the prepared minimum for base, S and twin qualification. It defaults to 20.
 The 8d4db75a run's post-acquisition amendment sets the minimum to 19 for that
-historical export. For the expansion, compute development metrics and gates on
-the full development panel, including all 12 confirmation32 replays. Report
-metrics and edit-type counts for the pooled panel, for its fresh and replay
-subsets and for the pooled panel without task 4371. In main-run cross-validation, development rates are diagnostics. Keep
+historical export. For the expansion, the
+[re-split export](data-generation-redesign.md#development-re-split) makes
+development a stratified draw of 20 fresh Parasail triples whose joint edit
+types match the fresh pool. Compute development metrics and gates on those 20
+under the expansion minimum of 19. Score the 12 confirmation32 replays
+separately as an out-of-pipeline diagnostic: score the parent export's prepared
+development panel and report only its replays, with and without task 4371,
+with their edit-type counts. Its seven fresh tasks are twin training data in the
+re-split export. The replays gate nothing. In main-run cross-validation, development rates are diagnostics. Keep
 honest base and S qualification for downstream handoff.
 Compare historical verdicts on identical statement/program bytes only, labelling
 runtime and recipe differences. Task-matched regenerated programs permit corpus

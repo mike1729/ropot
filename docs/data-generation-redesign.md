@@ -324,6 +324,41 @@ earlier 95-task prefix is unchanged. Shared honest and development are also
 unchanged. The amended export holds 12 shared honest, 102 twin continuation and
 20 development triples. The unamended export stays as published.
 
+### Development re-split
+
+The amended development panel did not match twin training. Twelve of its 20
+tasks were confirmation32 replays from an older prompt and provider: 18 of 20
+actor attacks came from DeepInfra, and most replay actor attacks were
+insertions. An edit-type-only rule fitted on twins therefore scored about 0.52
+there, against about 0.6 within twins. All 50 development-group tasks of the
+cohort have been attempted, so a fresh panel would have used confirmation or
+held-back construction tasks. On 2026-11-27 the user chose a stratified draw
+from the triples already acquired.
+
+The run's `export-amendment-resplit.json`, of kind
+`whole-program-expansion-amendment-v3`, keeps the v1 surplus move and adds a
+pinned `development_resplit` with rule `joint-edit-type-proportional-v1`:
+
+- **Pool:** every fresh triple outside shared honest in the amended export, 79
+  first-attempt tasks, all with Parasail actor attacks. Without a recovery plan
+  pin, the pool must equal that set. With one, it may omit the lane's triples,
+  which can only join twin continuation.
+- **Draw:** 20 tasks. Each joint actor and synthetic edit type gets a
+  proportional quota by largest remainder, with ties in stratum order. Within a
+  stratum, tasks rank by SHA-256 of the seed and task ID. `export_run` and
+  `monitor_training prepare` rederive the draw from receipt edit types and
+  require the pinned list.
+- **Moves:** undrawn development tasks join the end of twin continuation in
+  order. The 12 replays leave this export; the
+  [twin plan](twin-training-plan.md#1-qualify-the-interface) scores them
+  separately as a diagnostic.
+
+The re-split export holds 12 shared honest, 90 twin continuation and 20
+development triples. Development has actor deletion / replacement / insertion
+counts 6 / 10 / 4 and synthetic 3 / 10 / 7. The twin roster has 31 / 41 / 18
+and 14 / 46 / 30. The edit-type rule fitted on the 90 twin tasks scores 0.62 on
+them and 0.61 on the new panel.
+
 ### Edit-type mix
 
 The [8d4db75a export](#amended-8d4db75a-export) has these counts from the attack

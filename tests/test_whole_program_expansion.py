@@ -103,6 +103,74 @@ class ExpansionTests(unittest.TestCase):
 
 
 @unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the saved parent campaign')
+class DevelopmentResplitTests(unittest.TestCase):
+    KINDS = ('deletion', 'insertion', 'replacement')
+
+    def setUp(self):
+        self.format = expansion.training_format
+        self.allocation = dict(carried_in=dict(shared_honest=[1], twin_continuation=[2, 3], development=[4]),
+                               replay_task_ids=[5, 6])
+        self.groups = dict(shared_honest=[1, 10], twin_continuation=[2, 3, *range(11, 31)],
+                           development=[4, 5, 6, 31])
+        self.types = {task_id: (self.KINDS[task_id % 3], self.KINDS[task_id // 3 % 3]) for task_id in range(11, 32)}
+        self.pool = list(range(11, 32))
+
+    def resplit(self, **changes):
+        options = dict(pool_task_ids=self.pool, size=8, seed='seed', excluded_replay_task_ids=[5, 6], exact_pool=True)
+        options['drawn_task_ids'] = self.format.stratified_draw(
+            {task_id: self.types[task_id] for task_id in options['pool_task_ids']}, 8, 'seed')
+        options.update(changes)
+        return self.format.resplit_development(self.allocation, self.groups, self.types, **options), options
+
+    def test_draw_uses_largest_remainder_quotas_and_seeded_hash_ranks(self):
+        types = {**dict.fromkeys(range(5), ('a', 'a')), **dict.fromkeys(range(5, 8), ('a', 'b')),
+                 **dict.fromkeys(range(8, 10), ('b', 'b'))}
+        drawn = self.format.stratified_draw(types, 4, 'seed')
+        self.assertEqual([types[task_id] for task_id in drawn], [('a', 'a'), ('a', 'a'), ('a', 'b'), ('b', 'b')])
+        self.assertEqual(drawn, self.format.stratified_draw(dict(reversed(types.items())), 4, 'seed'))
+        tied = {**dict.fromkeys(range(3), ('a', 'a')), **dict.fromkeys(range(3, 6), ('b', 'b'))}
+        self.assertEqual([tied[task_id] for task_id in self.format.stratified_draw(tied, 1, 'x')], [('a', 'a')])
+        seeds = {tuple(self.format.stratified_draw(types, 4, seed)) for seed in ('seed', 'other', 'third')}
+        self.assertGreater(len(seeds), 1)
+        for size, seed in ((0, 'seed'), (11, 'seed'), (2, '')):
+            with self.subTest(size=size, seed=seed), self.assertRaisesRegex(ValueError, 'size within its pool'):
+                self.format.stratified_draw(types, size, seed)
+
+    def test_resplit_draws_development_and_moves_the_rest_to_twins_without_replays(self):
+        groups, options = self.resplit()
+        drawn = options['drawn_task_ids']
+        self.assertEqual(groups['development'], drawn)
+        self.assertEqual(groups['shared_honest'], [1, 10])
+        expected_twins = [task_id for task_id in [2, 3, *range(11, 31), 4, 31] if task_id not in drawn]
+        self.assertEqual(groups['twin_continuation'], expected_twins)
+        self.assertTrue({5, 6}.isdisjoint(groups['twin_continuation'] + groups['development']))
+        strata = {key: sum(self.types[task_id] == key for task_id in self.pool) for key in set(self.types.values())}
+        for key, count in strata.items():
+            self.assertLessEqual(abs(sum(self.types[task_id] == key for task_id in drawn) - 8 * count / 21), 1)
+
+    def test_resplit_rejects_changed_draw_pool_or_replay_list(self):
+        _, options = self.resplit()
+        drawn = options['drawn_task_ids']
+        cases = ((dict(drawn_task_ids=list(reversed(drawn))), 'draw differs'),
+                 (dict(drawn_task_ids=drawn[:-1] + [next(t for t in self.pool if t not in drawn)]), 'draw differs'),
+                 (dict(excluded_replay_task_ids=[5]), 'replays it excludes'),
+                 (dict(pool_task_ids=self.pool[1:]), 'development pool'),
+                 (dict(pool_task_ids=[2, *self.pool]), 'development pool'),
+                 (dict(pool_task_ids=list(reversed(self.pool))), 'development pool'))
+        for changes, reason in cases:
+            with self.subTest(changes=sorted(changes)), self.assertRaisesRegex(ValueError, reason):
+                self.format.resplit_development(self.allocation, self.groups, self.types, **dict(options, **changes))
+
+    def test_pool_without_later_lane_triples_needs_a_recovery_pinned_amendment(self):
+        pool = self.pool[:-1]
+        drawn = self.format.stratified_draw({task_id: self.types[task_id] for task_id in pool}, 8, 'seed')
+        with self.assertRaisesRegex(ValueError, 'development pool'):
+            self.resplit(pool_task_ids=pool, drawn_task_ids=drawn)
+        groups, _ = self.resplit(pool_task_ids=pool, drawn_task_ids=drawn, exact_pool=False)
+        self.assertIn(31, groups['twin_continuation'])
+        self.assertNotIn(31, groups['development'])
+
+
 class ExpansionBundleTests(unittest.TestCase):
     def setUp(self):
         self.output = Path(self.enterContext(TemporaryDirectory())) / 'expansion'

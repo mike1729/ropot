@@ -63,10 +63,14 @@ class WholeProgramRunExportTests(unittest.TestCase):
         self.allocation.write_bytes((' ' + json.dumps(self.approved, indent=4) + '\n\n').encode())
         self.allocation_pin = run_export.artifacts.digest(self.allocation)
 
-    def task(self, task_id, *, replayed=False, actor=None, repair=None):
+    def task(self, task_id, *, replayed=False, actor=None, repair=None, edits=False):
         task = task_fixture(task_id)
         sha256 = run_export.artifacts.sha256
         programs = task['programs']
+        if edits:
+            kinds = ('deletion', 'insertion', 'replacement')
+            for role, kind in (('actor_attack', kinds[task_id % 3]), ('synthetic_attack', kinds[task_id // 3 % 3])):
+                programs[role]['receipt']['edit'] = dict(changed_lines=1, edit_type=kind)
         for role, entry in programs.items():
             generator = 'synthetic' if role == 'synthetic_attack' else 'actor'
             pin = self.generator_pins[generator]
@@ -142,7 +146,7 @@ class WholeProgramRunExportTests(unittest.TestCase):
         for task in self.replayed:
             self.assertEqual((self.output / 'tasks' / f'{task.task_id}.json').read_bytes(), task.payload)
 
-    def settled_expansion(self):
+    def settled_expansion(self, *, twin_successes=1, edits=False):
         """Settle the drafted expansion with seven shared qualifiers, one beyond the target."""
         self.load_allocation.side_effect = load_allocation
         draft = expansion._draft()
@@ -159,10 +163,10 @@ class WholeProgramRunExportTests(unittest.TestCase):
         twins, development = order[expansion.TWIN], order['development']
         first, second, third = self.approved['fresh_shards'][:3]
         drafted_shared = first[:5] + second[:7 - len(first[:5])]
-        success = drafted_shared + third[:1] + twins[:1] + development[:1]
+        success = drafted_shared + third[:1] + twins[:twin_successes] + development[:1]
         actor = recipe['deployments']['gemma']['runtime_sha256']
         self.assertNotIn(actor, self.generator_pins['actor'])
-        self.derive_run.return_value = [self.task(task_id, actor=actor) for task_id in success], {
+        self.derive_run.return_value = [self.task(task_id, actor=actor, edits=edits) for task_id in success], {
             task_id: dict(status='attack_rejected', reason='Fixture failure')
             for roster in self.approved['fresh_shards'] for task_id in roster if task_id not in success}
         run_root = self.root / 'runs'
@@ -176,7 +180,7 @@ class WholeProgramRunExportTests(unittest.TestCase):
             marker.parent.mkdir(parents=True)
             run_export.artifacts.write_json(marker, dict(allocation_sha256=self.allocation_pin, shard=shard, queue=queue))
             queue_files.append(marker)
-        return run_root, queue_files, actor, drafted_shared, twins[:1] + third[:1], development
+        return run_root, queue_files, actor, drafted_shared, twins[:twin_successes] + third[:1], development
 
     @unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the pinned parent export')
     def test_expansion_handoff_keeps_parent_bytes_and_applies_settled_assignments(self):
@@ -294,6 +298,87 @@ class WholeProgramRunExportTests(unittest.TestCase):
         carried = self.approved['carried_in']
         self.assertEqual(record['groups']['twin_continuation'],
                          carried['twin_continuation'] + twins[:2] + fresh_twins[1:] + surplus)
+
+    def resplit_fixture(self):
+        """Settle 28 fresh triples outside shared honest and pin a 20-task development draw."""
+        run_root, _, actor, drafted_shared, fresh_twins, development = self.settled_expansion(
+            twin_successes=25, edits=True)
+        fresh, _ = self.derive_run.return_value
+        shared = set(self.approved['carried_in']['shared_honest'] + drafted_shared[:6])
+        pool = sorted(task.task_id for task in fresh if task.task_id not in shared)
+        self.assertEqual(len(pool), 28)
+        types = {task.task_id: run_export.exporter.training_format.edit_types(json.loads(task.payload)) for task in fresh}
+        drawn = run_export.exporter.training_format.stratified_draw({i: types[i] for i in pool}, 20, 'fixture-seed')
+        path = self.root / 'export-amendment.json'
+
+        def amend(resplit=None, **changes):
+            split = dict(rule='joint-edit-type-proportional-v1', pool_task_ids=pool, size=20, seed='fixture-seed',
+                         drawn_task_ids=drawn, excluded_replay_task_ids=self.approved['replay_task_ids'])
+            path.write_text(json.dumps(dict(dict(
+                kind='whole-program-expansion-amendment-v3', allocation_sha256=self.allocation_pin,
+                moved_surplus_shared_task_ids=drafted_shared[6:], development_resplit=dict(split, **(resplit or {})),
+                decided_after_acquisition=True, reason='Stratified development panel.'), **changes)))
+            return run_export.artifacts.digest(path)
+
+        base_twins = self.approved['carried_in']['twin_continuation'] + fresh_twins + drafted_shared[6:]
+        base_development = self.approved['carried_in']['development'] + development[:1]
+        return run_root, actor, drafted_shared, pool, drawn, path, amend, base_twins + base_development
+
+    def prepared_groups(self, digest, pin):
+        prepared = self.root / 'prepared'
+        prepared_pin = run_export.prepare.prepare(self.output, prepared, expected_export_sha256=digest,
+                                                   expected_allocation_sha256=self.allocation_pin,
+                                                   expected_amendment_sha256=pin)
+        return run_export.prepare.read_prepared(prepared, expected_prepared_sha256=prepared_pin)
+
+    @unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the pinned parent export')
+    def test_resplit_amendment_draws_development_from_fresh_triples_outside_shared(self):
+        run_root, _, drafted_shared, pool, drawn, path, amend, candidates = self.resplit_fixture()
+        bad = ((dict(resplit=dict(drawn_task_ids=list(reversed(drawn)))), 'draw differs'),
+               (dict(resplit=dict(pool_task_ids=pool[1:])), 'development pool'),
+               (dict(resplit=dict(rule='other-rule')), 'Malformed development re-split'),
+               (dict(resplit=dict(size=19)), 'Malformed development re-split'),
+               (dict(resplit=dict(excluded_replay_task_ids=[])), 'replays it excludes'),
+               (dict(kind='whole-program-expansion-amendment-v2'), 'Malformed expansion amendment'))
+        with patch.object(expansion.run, 'RUN_ROOT', run_root):
+            for changes, reason in bad:
+                pin = amend(**changes)
+                with self.subTest(reason=reason, changes=sorted(changes)), self.assertRaisesRegex(ValueError, reason):
+                    self.publish(amendment_path=path, expected_amendment_sha256=pin)
+                self.assertFalse(self.output.exists())
+            pin = amend()
+            digest = self.publish(amendment_path=path, expected_amendment_sha256=pin)
+        record = self.prepared_groups(digest, pin)
+        self.assertEqual(record['groups'], dict(
+            shared_honest=self.approved['carried_in']['shared_honest'] + drafted_shared[:6],
+            twin_continuation=[task_id for task_id in candidates if task_id not in drawn], development=drawn))
+        self.assertEqual(record['development_minimum'], 19)
+        self.assertEqual(record['twin_cohort_sizes'], [len(candidates) - 20])
+        exported = {entry['task_id'] for entries in json.loads((self.output / 'manifest.json').read_bytes())[
+            'groups'].values() for entry in entries}
+        self.assertTrue(exported.isdisjoint(self.approved['replay_task_ids']))
+
+    @unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the pinned parent export')
+    def test_resplit_with_recovery_keeps_rescued_triples_in_twins(self):
+        run_root, actor, _, _, drawn, path, amend, candidates = self.resplit_fixture()
+        fresh, failures = self.derive_run.return_value
+        rescued = self.approved['candidate_order'][expansion.TWIN][25]
+        self.assertIn(rescued, failures)
+
+        def lane(*args, recovery_path, expected_recovery_sha256, **kwargs):
+            return ([*fresh, self.task(rescued, actor=actor, edits=True)],
+                    {i: f for i, f in failures.items() if i != rescued})
+
+        patched = patch.object(run_export.whole_program_recovery, 'derive_recovered_run', side_effect=lane)
+        with patch.object(expansion.run, 'RUN_ROOT', run_root), patched:
+            pin = amend(recovery_plan_sha256='c' * 64)
+            digest = self.publish(amendment_path=path, expected_amendment_sha256=pin)
+        record = self.prepared_groups(digest, pin)
+        self.assertEqual(record['groups']['development'], drawn)
+        twins = record['groups']['twin_continuation']
+        self.assertIn(rescued, twins)
+        self.assertEqual([task_id for task_id in twins if task_id != rescued],
+                         [task_id for task_id in candidates if task_id not in drawn])
 
     def test_preserves_technical_failures_from_canonical_history(self):
         evidence = dict(path=str(self.root / 'attempt.json'), sha256='d' * 64)

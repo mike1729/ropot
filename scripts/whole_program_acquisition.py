@@ -323,6 +323,11 @@ def receive_round(directory, *, expected_launch_sha256):
         if family not in roles:
             raise ValueError('Invalid continuation family')
         roles = {family: roles[family]}
+    elif 'recovery' in plan:
+        # A recovery lane round runs the one family its plan names.
+        if len(plan['rounds']) != 1 or not plan['rounds'].keys() <= roles.keys():
+            raise ValueError('Invalid recovery family')
+        roles = {family: roles[family] for family in plan['rounds']}
     if roles.keys() != outcome['rounds'].keys() or roles.keys() != manifest['rounds'].keys():
         raise ValueError('Saved round families differ from the acquisition plan')
     roster = plan['roster']

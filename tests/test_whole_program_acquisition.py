@@ -183,6 +183,12 @@ class AcquisitionRoundTests(unittest.TestCase):
         self.assertNotIn("campaign", plan)
         self.assertEqual(plan["rounds"]["qwen"]["requests"][0]["seed"], retry)
         self.assertEqual(list(read(directory / "launch/launch.json")["rounds"]), ["qwen"])
+        pin = artifacts.digest(directory / "launch/launch.json")
+        self.fixture_outcome(directory, pin)
+        received = acquisition.receive_round(directory, expected_launch_sha256=pin)
+        self.assertEqual(list(received[87]), ["donor_attack"])
+        self.assertEqual(received[87]["donor_attack"]["status"], "completed")
+        self.assertEqual(received[87]["donor_attack"]["request"]["seed"], retry)
         rejected = self.root / "rejected"
         for changes, reason in ((dict(attempt=2), "attempt"), (dict(attempt=1, family="qwen"), "recovery round"),
                                 (dict(attempt=3, recovery=binding, family="qwen"), "attempt"),

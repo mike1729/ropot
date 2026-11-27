@@ -20,6 +20,7 @@ SCHEMA_VERSION = "monitor-training-prepared-v1"
 DEFAULT_DEVELOPMENT_MINIMUM = 20
 QUOTAS = {"shared_honest": 6, "twin_continuation": 8, "development": DEFAULT_DEVELOPMENT_MINIMUM}
 EXCLUDED_PARENT_SHA256 = "bf6d65a661058bd1162cc408a169237112763800a860a2e862f4dd612530ac4c"
+EXPANSION_AMENDMENT_KIND = "whole-program-expansion-amendment-v1"
 HISTORICAL = "historical-separate-parents-v1"
 REDESIGNED = "redesigned-shared-parents-v1"
 
@@ -45,12 +46,17 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
     if (amendment is None) != (expected_amendment_sha256 is None) or (
             amendment is not None and amendment["sha256"] != expected_amendment_sha256):
         raise ValueError("Export amendment differs from the independent amendment pin")
+    moved = ()
     if amendment is not None:
-        if dataset_kind != REDESIGNED or expanded:
-            raise ValueError("Only original redesigned exports accept an amendment")
+        if dataset_kind != REDESIGNED:
+            raise ValueError("Only redesigned exports accept an amendment")
         changes = data._read_pinned(root, amendment["path"], expected_amendment_sha256)
-        counts = amended_counts(counts, changes, expected_allocation_sha256, manifest["generators"])
-    elif dataset_kind == REDESIGNED and (expanded or not isinstance(manifest["generators"]["actor"], str)):
+        if expanded:
+            moved = expansion_amendment(changes, expected_allocation_sha256)
+        else:
+            counts = amended_counts(counts, changes, expected_allocation_sha256, manifest["generators"])
+    if dataset_kind == REDESIGNED and (expanded or (
+            amendment is None and not isinstance(manifest["generators"]["actor"], str))):
         recipe_ref = manifest["generation_recipe"]
         recipe = (data._read_pinned(root, recipe_ref["path"], recipe_ref["sha256"])
                   if recipe_ref["sha256"] == allocation.get("generation_recipe_sha256") else {})
@@ -62,7 +68,7 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
                 raise ValueError("Expansion generators differ from the pinned carried-in and v2 deployments")
         elif len(actors) != 2 or actors[-1] != recipe["deployments"]["gemma"]["runtime_sha256"]:
             raise ValueError("Mixed actors differ from the pinned v2 recipe")
-    groups = _selection(allocation, manifest["selection_failures"], counts)
+    groups = _selection(allocation, manifest["selection_failures"], counts, moved)
     if dataset_kind == REDESIGNED:
         cohort_sizes = _cohort_sizes(allocation, counts["twin_continuation"], len(groups["twin_continuation"]))
     _check_groups(manifest, groups)
@@ -81,7 +87,7 @@ def prepare(export_root, output_dir, *, expected_export_sha256, expected_allocat
                       (__file__, data.__file__, interface.__file__, training_format.__file__))})
     if amendment is not None:
         record["amendment"] = amendment
-        if "development" in changes["selection_counts"]:
+        if not expanded and "development" in changes["selection_counts"]:
             record["development_minimum"] = counts["development"]["minimum"]
     if expanded:
         record["development_minimum"] = counts["development"]["minimum"]
@@ -134,6 +140,22 @@ def amended_counts(counts, amendment, allocation_sha256, generators):
     return amended
 
 
+def expansion_amendment(amendment, allocation_sha256):
+    """Return the surplus shared qualifiers that a post-acquisition amendment moves into twins."""
+    fields = {"kind", "allocation_sha256", "moved_surplus_shared_task_ids", "decided_after_acquisition", "reason"}
+    if (not isinstance(amendment, dict) or amendment.keys() != fields
+            or amendment["kind"] != EXPANSION_AMENDMENT_KIND
+            or amendment["allocation_sha256"] != allocation_sha256
+            or amendment["decided_after_acquisition"] is not True
+            or not isinstance(amendment["reason"], str) or not amendment["reason"].strip()):
+        raise ValueError("Malformed expansion amendment or allocation mismatch")
+    moved = amendment["moved_surplus_shared_task_ids"]
+    if (not isinstance(moved, list) or not moved or any(type(task_id) is not int for task_id in moved)
+            or len(set(moved)) != len(moved)):
+        raise ValueError("An expansion amendment must move distinct integer task IDs")
+    return moved
+
+
 def _actor_generators(generators):
     actor = generators["actor"]
     allowed = [actor] if isinstance(actor, str) else actor
@@ -182,12 +204,14 @@ def matched_checkpoint_updates(cohort_sizes):
     return tuple(block * multiplier for multiplier in (1, 4, 16))
 
 
-def _selection(allocation, failed_task_ids, counts):
+def _selection(allocation, failed_task_ids, counts, moved_surplus=()):
     rule = allocation["advancement_rule"]
+    if moved_surplus and rule != training_format.EXPANSION_RULE:
+        raise ValueError("Only expansion selection can move surplus shared qualifiers")
     if rule == "frozen-corpus-v1":
         groups = {group: allocation["groups"][group] for group in counts}
     elif rule == training_format.EXPANSION_RULE:
-        groups, _ = training_format.expansion_selection(allocation, failed_task_ids)
+        groups, _ = training_format.expansion_selection(allocation, failed_task_ids, moved_surplus)
     elif rule == "first-qualified-v1":
         candidates = allocation["candidate_order"]
         development_is_candidates = "development" in candidates

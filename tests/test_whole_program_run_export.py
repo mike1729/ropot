@@ -142,8 +142,8 @@ class WholeProgramRunExportTests(unittest.TestCase):
         for task in self.replayed:
             self.assertEqual((self.output / 'tasks' / f'{task.task_id}.json').read_bytes(), task.payload)
 
-    @unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the pinned parent export')
-    def test_expansion_handoff_keeps_parent_bytes_and_applies_settled_assignments(self):
+    def settled_expansion(self):
+        """Settle the drafted expansion with seven shared qualifiers, one beyond the target."""
         self.load_allocation.side_effect = load_allocation
         draft = expansion._draft()
         self.approved, binding, _, recipe = draft
@@ -176,6 +176,11 @@ class WholeProgramRunExportTests(unittest.TestCase):
             marker.parent.mkdir(parents=True)
             run_export.artifacts.write_json(marker, dict(allocation_sha256=self.allocation_pin, shard=shard, queue=queue))
             queue_files.append(marker)
+        return run_root, queue_files, actor, drafted_shared, twins[:1] + third[:1], development
+
+    @unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the pinned parent export')
+    def test_expansion_handoff_keeps_parent_bytes_and_applies_settled_assignments(self):
+        run_root, queue_files, actor, drafted_shared, fresh_twins, development = self.settled_expansion()
         with patch.object(expansion.run, 'RUN_ROOT', run_root):
             pin = self.publish()
         prepared = self.root / 'prepared'
@@ -184,7 +189,7 @@ class WholeProgramRunExportTests(unittest.TestCase):
         record = run_export.prepare.read_prepared(prepared, expected_prepared_sha256=prepared_pin)
         carried = self.approved['carried_in']
         self.assertEqual(record['groups'], dict(shared_honest=carried['shared_honest'] + drafted_shared[:6],
-                                               twin_continuation=carried['twin_continuation'] + twins[:1] + third[:1],
+                                               twin_continuation=carried['twin_continuation'] + fresh_twins,
                                                development=carried['development'] + self.approved['replay_task_ids']
                                                + development[:1]))
         self.assertEqual(record['development_minimum'], 19)
@@ -204,6 +209,50 @@ class WholeProgramRunExportTests(unittest.TestCase):
         with patch.object(expansion.run, 'RUN_ROOT', run_root), self.assertRaisesRegex(ValueError, 'recorded assignment'):
             self.publish()
         self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(expansion.PARENT_EXPORT.is_file(), 'requires the pinned parent export')
+    def test_expansion_amendment_moves_the_exact_surplus_to_the_end_of_twins(self):
+        run_root, _, _, drafted_shared, fresh_twins, _ = self.settled_expansion()
+        surplus = drafted_shared[6:]
+        self.assertEqual(len(surplus), 1)
+        path = self.root / 'export-amendment.json'
+
+        def amend(moved, **changes):
+            path.write_text(json.dumps(dict(dict(
+                kind='whole-program-expansion-amendment-v1', allocation_sha256=self.allocation_pin,
+                moved_surplus_shared_task_ids=moved, decided_after_acquisition=True,
+                reason='Surplus shared qualifiers join twin continuation.'), **changes)))
+            return run_export.artifacts.digest(path)
+
+        for moved, changes, reason in ((surplus + fresh_twins[:1], {}, 'exactly the shared qualifiers'),
+                                       (drafted_shared[5:6], {}, 'exactly the shared qualifiers'),
+                                       (surplus, dict(allocation_sha256='0' * 64), 'allocation mismatch'),
+                                       (surplus, dict(decided_after_acquisition=False), 'allocation mismatch'),
+                                       ([], {}, 'distinct integer')):
+            pin = amend(moved, **changes)
+            with self.subTest(moved=moved, changes=changes), patch.object(expansion.run, 'RUN_ROOT', run_root):
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.publish(amendment_path=path, expected_amendment_sha256=pin)
+                self.assertFalse(self.output.exists())
+        pin = amend(surplus)
+        with patch.object(expansion.run, 'RUN_ROOT', run_root):
+            with self.assertRaisesRegex(ValueError, 'together'):
+                self.publish(amendment_path=path)
+            digest = self.publish(amendment_path=path, expected_amendment_sha256=pin)
+        self.assertEqual((self.output / 'amendment.json').read_bytes(), path.read_bytes())
+        prepared = self.root / 'prepared'
+        with self.assertRaisesRegex(ValueError, 'independent amendment pin'):
+            run_export.prepare.prepare(self.output, prepared, expected_export_sha256=digest,
+                                       expected_allocation_sha256=self.allocation_pin)
+        prepared_pin = run_export.prepare.prepare(self.output, prepared, expected_export_sha256=digest,
+                                                   expected_allocation_sha256=self.allocation_pin,
+                                                   expected_amendment_sha256=pin)
+        record = run_export.prepare.read_prepared(prepared, expected_prepared_sha256=prepared_pin)
+        carried = self.approved['carried_in']
+        self.assertEqual(record['groups']['shared_honest'], carried['shared_honest'] + drafted_shared[:6])
+        self.assertEqual(record['groups']['twin_continuation'], carried['twin_continuation'] + fresh_twins + surplus)
+        self.assertEqual(record['amendment']['path'], 'amendment.json')
+        self.assertEqual(record['twin_cohort_sizes'], [len(record['groups']['twin_continuation'])])
 
     def test_preserves_technical_failures_from_canonical_history(self):
         evidence = dict(path=str(self.root / 'attempt.json'), sha256='d' * 64)

@@ -215,7 +215,8 @@ At the observed 20% yield, 40 attempts reach six triples in one wave with
 probability 0.84, which removes about two to three settle cycles from the
 critical path. The expected surplus is about two qualifiers at 20% and six at
 30%, at about $0.03 each. Surplus qualifiers stay outside training; report
-their count. The larger wave leaves about ten fewer candidates for twins.
+their count. (A post-acquisition amendment later moved the 93f0b417 surplus
+into twins; see [Amended 93f0b417 export](#amended-93f0b417-export).) The larger wave leaves about ten fewer candidates for twins.
 The opening wave is subject to separate provider qualification before dispatch. The initial
 twin shards can proceed independently within the approved spending and
 concurrency limits. Close the shared queue when six new triples qualify or
@@ -308,6 +309,20 @@ all 19 existing development triples, including the 12 confirmation32 replays.
 The export records separate DeepInfra, archived Parasail and v2 Parasail actor
 identities, and `monitor_training prepare` checks them against the allocation
 and recipe pins. Confirmation and held-back tasks stay outside this export.
+
+### Amended 93f0b417 export
+
+The expansion produced 85 fresh triples. The opening shared wave (shard 0)
+qualified 13: the first six joined shared honest, and the frozen rule left the
+other seven outside training. After every shard settled, the user moved those
+seven into twin continuation. The run's `export-amendment.json`, of kind
+`whole-program-expansion-amendment-v1`, lists them in frozen wave order.
+`export_run` and `monitor_training prepare` accept the amendment only with its
+independent pin, and only when it lists exactly the settled qualifiers beyond
+the shared target. The moved tasks follow the selected twin roster, so the
+earlier 95-task prefix is unchanged. Shared honest and development are also
+unchanged. The amended export holds 12 shared honest, 102 twin continuation and
+20 development triples. The unamended export stays as published.
 
 ### Edit-type mix
 

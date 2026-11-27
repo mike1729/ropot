@@ -46,14 +46,14 @@ def _carried_triples(allocation):
 
 
 def _publish_expansion(output_dir, allocation, allocation_raw, allocation_sha, recipe_raw, qualified,
-                       failure_reasons, failures, validate_export):
+                       failure_reasons, failures, validate_export, amendment_raw=None, moved=()):
     recipe = json.loads(recipe_raw)
     generators = prepare.expansion_generators(allocation, recipe)
     gemma = recipe['deployments']['gemma']['runtime_sha256']
     if any(task.generators != (gemma, generators['synthetic']) or task.repair_generator_sha256 is not None
            or task.replayed for task in qualified.values()):
         raise ValueError('Fresh expansion triples require the pinned v2 generators')
-    groups = prepare._selection(allocation, failures, prepare._selection_counts(allocation))
+    groups = prepare._selection(allocation, failures, prepare._selection_counts(allocation), moved)
     _, transferred = exporter.training_format.expansion_selection(allocation, failures)
     transferred = set(transferred)
     for shard, ids in enumerate(allocation['fresh_shards']):
@@ -72,7 +72,8 @@ def _publish_expansion(output_dir, allocation, allocation_raw, allocation_sha, r
     return exporter.publish(
         output_dir, selected, allocation=allocation_raw, recipe=recipe_raw, generators=generators,
         upstream_version=allocation['kind'], selection_failures=failures, replay_task_ids=allocation['replay_task_ids'],
-        validate_export=validate_export, failure_reasons={str(i): failure_reasons[i] for i in failures})
+        validate_export=validate_export, failure_reasons={str(i): failure_reasons[i] for i in failures},
+        amendment=amendment_raw)
 
 
 def export_run(allocation_path, exposure_path, recipe_path, data_root, output_dir, *, expected_allocation_sha256,
@@ -81,6 +82,7 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
     """Derive live dispositions from saved evidence and apply the reviewed selection rule.
 
     An independently pinned amendment may lower selection minimums and admit further actor deployments.
+    For an expansion, it may instead move the surplus shared qualifiers to the end of twin continuation.
     """
     if Path(output_dir).exists() or Path(output_dir).is_symlink():
         raise FileExistsError(output_dir)
@@ -93,12 +95,13 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
     if (amendment_path is None) != (expected_amendment_sha256 is None):
         raise ValueError('Pin an export amendment together with its path')
     amendment_raw = None
+    moved = ()
     derive = whole_program_history.derive_run
     if amendment_path is not None:
-        if expanded:
-            raise ValueError('Expansion selection requires its pinned allocation')
         amendment_raw = _read_pinned(amendment_path, expected_amendment_sha256)
-        if expected_allocation_sha256 == whole_program_amended_run.ALLOCATION_SHA256:
+        if expanded:
+            moved = prepare.expansion_amendment(json.loads(amendment_raw), expected_allocation_sha256)
+        elif expected_allocation_sha256 == whole_program_amended_run.ALLOCATION_SHA256:
             derive = whole_program_amended_run.derive_amended_run
 
     candidates = allocation['candidate_order']
@@ -128,7 +131,7 @@ def export_run(allocation_path, exposure_path, recipe_path, data_root, output_di
 
     if expanded:
         return _publish_expansion(output_dir, allocation, allocation_raw, expected_allocation_sha256, recipe_raw,
-                                  qualified, failure_reasons, failures, validate_export)
+                                  qualified, failure_reasons, failures, validate_export, amendment_raw, moved)
     counts = prepare._selection_counts(allocation)
     replayed, generators = replay_whole_program.qualified_replay(data_root)
     parasail = whole_program_recipe.parasail

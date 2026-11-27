@@ -6,8 +6,12 @@ PHASES = {"shared_honest": "shared_honest_pretraining", "twin_continuation": "tw
 EXPANSION_RULE = "expansion-first-qualified-v1"
 
 
-def expansion_selection(allocation, failed_task_ids):
-    """Choose the first six new shared triples and append transferred waves to twins."""
+def expansion_selection(allocation, failed_task_ids, moved_surplus=()):
+    """Choose the first six new shared triples and append transferred waves to twins.
+
+    A pinned post-acquisition amendment may move the shared qualifiers beyond the
+    target to the end of twin continuation. It must name exactly those tasks.
+    """
     order = allocation["candidate_order"]
     failures = set(failed_task_ids)
     if failures - {task_id for shard in allocation["fresh_shards"] for task_id in shard}:
@@ -24,10 +28,14 @@ def expansion_selection(allocation, failed_task_ids):
         if len(selected) >= target:
             break
     transferred = order[PHASES["shared_honest"]][attempted:]
+    moved = list(moved_surplus)
+    if moved and moved != selected[target:]:
+        raise ValueError("Moved surplus must name exactly the shared qualifiers beyond the target, in order")
     carried = allocation["carried_in"]
     groups = {
         "shared_honest": carried["shared_honest"] + selected[:target],
-        "twin_continuation": carried["twin_continuation"] + qualified(order["twin_continuation"] + transferred),
+        "twin_continuation": (carried["twin_continuation"] + qualified(order["twin_continuation"] + transferred)
+                              + moved),
         "development": carried["development"] + allocation["replay_task_ids"] + qualified(order["development"]),
     }
     return groups, transferred

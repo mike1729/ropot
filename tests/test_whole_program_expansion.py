@@ -34,6 +34,28 @@ class ExpansionTests(unittest.TestCase):
         self.assertEqual(closed['surplus_shared_task_ids'], self.shared[6:opening])
         self.assertEqual(closed[expansion.TWIN], self.twins + self.shared[opening:])
 
+    def test_amendment_moves_exactly_the_surplus_to_the_end_of_twins(self):
+        twins = self.twins[:5]
+        allocation = dict(
+            candidate_order={expansion.SHARED: self.shared, expansion.TWIN: twins, 'development': [900, 901]},
+            fresh_shards=[self.shared[:40], self.shared[40:44], self.shared[44:48], self.shared[48:], twins,
+                          [900, 901]],
+            shared_wave_count=4, shared_honest_new_target=6, replay_task_ids=[800],
+            carried_in=dict(shared_honest=[700], twin_continuation=[701], development=[702]))
+        failures = [*self.shared[:30], 33, 35]
+        select = expansion.training_format.expansion_selection
+        unamended, transferred = select(allocation, failures)
+        self.assertEqual(transferred, self.shared[40:])
+        self.assertEqual(unamended['shared_honest'], [700, 31, 32, 34, 36, 37, 38])
+        self.assertEqual(unamended['twin_continuation'], [701, *twins, *self.shared[40:]])
+        amended, _ = select(allocation, failures, [39, 40])
+        self.assertEqual(amended['twin_continuation'], unamended['twin_continuation'] + [39, 40])
+        self.assertEqual({group: amended[group] for group in ('shared_honest', 'development')},
+                         {group: unamended[group] for group in ('shared_honest', 'development')})
+        for moved in ([40, 39], [39], [38, 39, 40], [39, 40, 41]):
+            with self.subTest(moved=moved), self.assertRaisesRegex(ValueError, 'exactly the shared qualifiers'):
+                select(allocation, failures, moved)
+
     def test_queue_cannot_keep_dispatching_as_shared_after_the_target_wave(self):
         outcomes = dict.fromkeys(self.shared[:expansion.SHARED_OPENING_WAVE_SIZE + 4], 'qualified')
         with self.assertRaisesRegex(ValueError, 'reached its target in an earlier wave'):

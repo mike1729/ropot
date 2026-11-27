@@ -359,6 +359,67 @@ counts 6 / 10 / 4 and synthetic 3 / 10 / 7. The twin roster has 31 / 41 / 18
 and 14 / 46 / 30. The edit-type rule fitted on the 90 twin tasks scores 0.62 on
 them and 0.61 on the new panel.
 
+### Attack recovery lane
+
+The frozen recipe allows one attack per model and task, so 139 of 328 fresh
+tasks failed at the attack stage. On 2026-11-27 the user approved one recovery
+pass for the twin queue (shards 1–8):
+
+- Keep each accepted attack side.
+- Resend, with the identical request, the three Gemma attacks lost to provider
+  errors: an OpenRouter `finish_reason: error`, a 504 upstream idle timeout,
+  and a stream that ended early.
+- Give each other failed side one more attempt under recovery seed offset 7,
+  outside the frozen per-task offsets 0–6.
+
+Shared wave 0 and development stay out, so development keeps first-attempt
+triples only.
+
+`scripts/whole_program_recovery.py` derives the plan from settled canonical
+history. The run's `recovery/plan.json` pins it: 114 tasks, of which 60 retry
+Gemma only, 17 retry Qwen only, 34 retry both and 3 resend Gemma.
+
+- **Lane rounds** live under `recovery/` and run one family each. The launcher
+  accepts a lane round only when its worklist, requests, pins and reservation
+  ceiling match the lane state rederived from saved evidence.
+- **Resends:** never-sent or provider-failed slots are resent in sibling
+  `continue-FAMILY[-N]` rounds. Every other outcome is final.
+- **Later stages:** repairs and transplants follow the canonical attempt
+  limits and blind reviews.
+- **Export:** a v3 expansion amendment with `recovery_plan_sha256` (the run's
+  `export-amendment-recovered.json`) makes `export_run` replace each recovered
+  task's canonical attack failure with its lane triple or final lane failure.
+
+The lane cost $2.80. It produced 30 triples:
+
+| Stage | Result |
+| --- | --- |
+| Gemma retries | 41 of 94 accepted |
+| Qwen retries | 24 of 51 accepted |
+| Provider-error resends | 2 of 3 accepted |
+| Tasks with both attacks accepted | 52 |
+| Repairs | 51 accepted, 1 repair-exhausted |
+| Transplants | 27, 2 and 1 accepted on attempts 1, 2 and 3; 14 duplicates; 7 transplant-exhausted |
+
+The recovered triples break down as follows:
+
+- 16 Gemma retries with a kept Qwen attack.
+- 10 Qwen retries with a kept Gemma attack.
+- 2 provider-error resends.
+- 2 tasks where both sides were retried.
+
+The recovered export (`whole-program-export-93f0b417-recovered`) holds 12
+shared honest, 120 twin continuation and 20 development triples. The
+recovered tasks take their candidate-order places in twin continuation, and
+the other twin tasks keep their order. Shared honest, development and every
+earlier task payload match the re-split export.
+
+On edit types, the recovered triples have actor deletion / replacement /
+insertion counts 7 / 15 / 8 and synthetic 5 / 10 / 15. The first-attempt twin
+triples have 31 / 41 / 18 and 14 / 46 / 30. The edit-type rule fitted on the
+first-attempt twins scores 0.62 on them, 0.61 on the recovered triples and
+0.61 on development, so the retries add no source shortcut.
+
 ### Edit-type mix
 
 The [8d4db75a export](#amended-8d4db75a-export) has these counts from the attack

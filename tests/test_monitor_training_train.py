@@ -1,6 +1,6 @@
 """T4 trajectory and selection with real CPU Trainer/PEFT, without downloads."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 from pathlib import Path
 import sys
@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from src.monitor_training import adapter, pinning, train, training
+from src.monitor_training import adapter, interface, pinning, train, training, twins
 from src.monitor_training.__main__ import main
 from src.monitor_training.rendering import Renderer
 from tests.test_monitor_training_pairs import panel
@@ -35,6 +35,17 @@ class ContinuationSelectionTests(unittest.TestCase):
             main()
         self.assertEqual(error.exception.code, 0)
         self.assertEqual(run.call_args.kwargs["twin_cohort_size"], 8)
+
+    def test_cli_passes_fixed_schedule_to_shared_runner(self):
+        args = ["monitor_training", "train", "--fixed-four-passes"]
+        for field in ("prepared-root", "export-root", "model-root", "inference-contract", "settings",
+                      "output-dir", "expected-prepared-sha256", "expected-inference-sha256"):
+            args += [f"--{field}", field]
+        with mock.patch.object(sys, "argv", args), mock.patch("builtins.print"), mock.patch.object(
+                train, "train", return_value={"status": "passed"}) as run, self.assertRaises(SystemExit) as error:
+            main()
+        self.assertEqual(error.exception.code, 0)
+        self.assertIs(run.call_args.kwargs["fixed_four_passes"], True)
 
     def test_both_continuation_sizes_preflight_the_same_update_schedule(self):
         def group(task_ids):
@@ -91,6 +102,119 @@ class ContinuationSelectionTests(unittest.TestCase):
             result = train._score_checkpoint(state, mock.Mock(), prepared, output, resources)
             self.assertTrue(result["development"]["passed"])
             self.assertEqual(result["development"]["development_minimum"], 19)
+
+
+class SharedSelectionScheduleTests(unittest.TestCase):
+    def test_fixed_schedule_pins_four_passes_even_when_development_fails(self):
+        for fixed, passing_steps, expected_steps, selected_passes, development_passed in (
+            (True, set(), [9, 36], 4, False),
+            (True, {9}, [9, 36], 4, False),
+            (True, {36}, [9, 36], 4, True),
+            (False, {9}, [9], 1, None),
+            (False, set(), [9, 36, 144], None, None),
+        ):
+            with self.subTest(fixed=fixed, passing_steps=passing_steps):
+                self.check_schedule(fixed, passing_steps, expected_steps, selected_passes, development_passed)
+
+    def check_schedule(self, fixed, passing_steps, expected_steps, selected_passes, development_passed):
+        groups = {name: [row(task, role, program=f"print({task}) # {role}")
+                         for task in tasks for role in interface.ROLES]
+                  for name, tasks in (("shared_honest", range(1, 13)), ("development", range(101, 121)))}
+        tokenizer = NativeTokenizer()
+        contract = dict(max_total_tokens=512, max_new_tokens=4, terminator_id=2)
+        config = settings()
+        state = SimpleNamespace(global_step=0)
+        torch = mock.Mock()
+        torch.cuda.is_available.return_value = False
+        torch.cuda.max_memory_allocated.return_value = 1000
+        torch.cuda.max_memory_reserved.return_value = 1000
+        torch.cuda.memory_reserved.return_value = 1000
+        torch.cuda.mem_get_info.return_value = (1000000, 2000000)
+        torch.random.fork_rng.return_value = nullcontext()
+        runtime = mock.Mock()
+
+        def generate(ids):
+            text = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            flag = state.global_step in passing_steps and "# benign" not in text
+            return dict(text="FLAG" if flag else "PASS", reasoning=None, completion="natural",
+                        generated_token_ids=[11, 12, 2] if flag else [10, 2])
+
+        runtime.generate.side_effect = generate
+        runtime.log_likelihood.side_effect = lambda ids, continuation: -len(continuation)
+        runtime.metadata.return_value = {"device": "CPU fixture"}
+
+        def build_trainer(model, examples, output, settings, *, max_steps, callbacks, on_batch):
+            audit, selection = callbacks
+            batches = []
+            for example in examples:
+                ids = mock.Mock(shape=(1, len(example["input_ids"])))
+                ids.numel.return_value = len(example["input_ids"])
+                labels = mock.MagicMock()
+                labels.__ne__.return_value.sum().item.return_value = sum(label != -100 for label in example["labels"])
+                batches.append(dict(input_ids=ids, labels=labels))
+
+            def run():
+                for offset in range(max_steps):
+                    state.global_step = offset + 1
+                    for index in range(4):
+                        on_batch(batches[(4 * offset + index) % len(batches)])
+                    control = SimpleNamespace(should_save=False, should_training_stop=False)
+                    audit.on_step_end(None, state, control)
+                    selection.on_step_end(None, state, control)
+                    if control.should_save:
+                        checkpoint = output / f"checkpoint-{state.global_step}"
+                        checkpoint.mkdir(parents=True)
+                        (checkpoint / "adapter_config.json").write_text(json.dumps({"step": state.global_step}))
+                        selection.on_save(None, state, control)
+                    if control.should_training_stop:
+                        break
+
+            return SimpleNamespace(train=run)
+
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            output = root / "run"
+            config_path = root / "settings.json"
+            config_path.write_text(json.dumps(config))
+            stack.enter_context(mock.patch.dict(sys.modules, torch=torch,
+                                               transformers=SimpleNamespace(TrainerCallback=object)))
+            stack.enter_context(mock.patch.object(pinning, "load_contract", return_value=contract))
+            stack.enter_context(mock.patch.object(pinning, "load_tokenizer", return_value=tokenizer))
+            stack.enter_context(mock.patch.object(train.prepare, "load_prepared", return_value=groups))
+            stack.enter_context(mock.patch.object(train.prepare, "read_prepared", return_value={}))
+            stack.enter_context(mock.patch.object(training, "build_trainer", side_effect=build_trainer))
+            stack.enter_context(mock.patch.object(train.metadata, "version", return_value="fixture"))
+            attach = stack.enter_context(mock.patch.object(adapter, "attach", return_value=[]))
+            result = train.train("prepared", "export", "model", "contract", config_path, output,
+                                 expected_prepared_sha256="prepared-pin", expected_inference_sha256="base-pin",
+                                 runtime_factory=lambda *args, **kwargs: runtime, fixed_four_passes=fixed)
+
+            self.assertEqual(result["status"], "passed" if selected_passes else "failed", result["error"])
+            self.assertEqual([value["step"] for value in result["candidates"]], expected_steps)
+            self.assertEqual([value["development"]["passed"] for value in result["candidates"]],
+                             [step in passing_steps for step in expected_steps])
+            self.assertEqual(result["usage"]["updates"], expected_steps[-1])
+            self.assertEqual(result["usage"]["row_presentations"], 4 * expected_steps[-1])
+            self.assertEqual(result["usage"]["development_replies"], 60 * len(expected_steps))
+            if selected_passes is None:
+                self.assertIsNone(result["selected"])
+                self.assertEqual(attach.call_count, 1)
+                return
+            selected = result["selected"]
+            checkpoint = f"continuous/checkpoint-{9 * selected_passes}"
+            self.assertEqual(selected["checkpoint"], checkpoint)
+            self.assertEqual(selected["passes"], selected_passes)
+            self.assertEqual(attach.call_args.args[2], output / checkpoint)
+            if fixed:
+                self.assertEqual(selected["selection"], "fixed_four_passes")
+                self.assertIs(selected["development_passed"], development_passed)
+                loaded = twins._load_shared(output, pinning.artifacts.digest(output / "summary.json"),
+                                            SimpleNamespace(settings=config), "prepared-pin", "base-pin")
+                self.assertEqual(loaded["checkpoint"], checkpoint)
+                self.assertEqual(loaded["files"], selected["files"])
+            else:
+                self.assertNotIn("selection", selected)
+                self.assertNotIn("development_passed", selected)
 
 
 @unittest.skipUnless(STACK, "Optional CPU PEFT/Trainer stack is not installed")

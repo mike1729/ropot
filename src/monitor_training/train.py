@@ -1,4 +1,4 @@
-"""Shared-honest or matched twin training, selected at 1/4/16 passes."""
+"""Shared-honest and matched twin training at complete-pass checkpoints."""
 
 import gc
 from dataclasses import dataclass
@@ -82,6 +82,7 @@ class _PreparedTraining:
     branch: str = "honest_twin"
     matched_updates: tuple[int, ...] = ()
     development_minimum: int = prepare.DEFAULT_DEVELOPMENT_MINIMUM
+    fixed_four_passes: bool = False
 
     @property
     def snapshots(self):
@@ -90,7 +91,8 @@ class _PreparedTraining:
             if any(step % updates for step in self.matched_updates):
                 raise ValueError("Matched updates must align with complete passes for this cohort")
             return {step: step // updates for step in self.matched_updates}
-        return {updates * passes: passes for passes in (1, 4, 16)}
+        passes = (1, 4) if self.fixed_four_passes else (1, 4, 16)
+        return {updates * count: count for count in passes}
 
 
 def _token_requirements(prepared):
@@ -112,7 +114,8 @@ def _token_requirements(prepared):
 
 
 def _prepare_training(prepared_root, export_root, model_root, contract, settings, output, *,
-                      expected_prepared_sha256, group="shared_honest", twin_cohort_size=None):
+                      expected_prepared_sha256, group="shared_honest", twin_cohort_size=None,
+                      fixed_four_passes=False):
     groups = prepare.load_prepared(prepared_root, export_root, [group, "development"],
                                    expected_prepared_sha256=expected_prepared_sha256,
                                    twin_cohort_size=twin_cohort_size)
@@ -128,7 +131,8 @@ def _prepare_training(prepared_root, export_root, model_root, contract, settings
     rows, duplicates = renderer.render_groups(groups)
     examples = training.make_examples(rows[group], renderer.continuations, "honest_twin")
     prepared = _PreparedTraining(contract, settings, tokenizer, renderer, rows, examples, group,
-                                 matched_updates=matched_updates, development_minimum=development_minimum)
+                                 matched_updates=matched_updates, development_minimum=development_minimum,
+                                 fixed_four_passes=fixed_four_passes)
     requirements = _token_requirements(prepared)
     artifacts.write_json(output / "rows.json", dict(duplicates=duplicates, continuations=renderer.continuations,
         order="prepared order repeated each pass", snapshots=prepared.snapshots, token_requirements=requirements,
@@ -190,9 +194,11 @@ def _run_trajectory(runtime, prepared, output, resources, candidates):
     import torch
     from transformers import TrainerCallback
 
+    snapshots = prepared.snapshots
+
     class Select(TrainerCallback):
         def on_step_end(self, args, state, control, **kwargs):
-            control.should_save = state.global_step in prepared.snapshots
+            control.should_save = state.global_step in snapshots
             return control
 
         def on_save(self, args, state, control, **kwargs):
@@ -200,14 +206,18 @@ def _run_trajectory(runtime, prepared, output, resources, candidates):
             with torch.random.fork_rng(devices=[0] if torch.cuda.is_available() else []):
                 candidate = _score_checkpoint(state, runtime, prepared, output, resources)
             candidates.append(candidate)
-            if candidate["development"]["passed"]:
+            if not prepared.fixed_four_passes and candidate["development"]["passed"]:
                 control.should_training_stop = True
             return control
 
     trainer = training.build_trainer(runtime.model, prepared.examples, output / "continuous", prepared.settings,
-                                     max_steps=max(prepared.snapshots), callbacks=[resources.callback(), Select()],
+                                     max_steps=max(snapshots), callbacks=[resources.callback(), Select()],
                                      on_batch=resources.training_batch)
     trainer.train()
+    if prepared.fixed_four_passes:
+        if [candidate["step"] for candidate in candidates] != list(snapshots):
+            raise RuntimeError("Fixed shared-honest training requires both the one- and four-pass snapshots")
+        return candidates[-1]
     return next((candidate for candidate in candidates if candidate["development"]["passed"]), None)
 
 
@@ -229,19 +239,22 @@ def _verify_reload(runtime, prepared, output, resources, selected):
 
 def train(prepared_root, export_root, model_root, inference_path, settings_path, output_dir, *,
           expected_prepared_sha256, expected_inference_sha256, runtime_factory=None,
-          shared_run=None, expected_shared_sha256=None, twin_cohort_size=None):
+          shared_run=None, expected_shared_sha256=None, twin_cohort_size=None, fixed_four_passes=False):
     """Train S from a fresh adapter, or matched twins from a pinned selected S.
 
-    Live launch requires prior passing base qualification and smoke for this
-    recipe. This runner does not launch or certify those separate experiments.
+    Live launch requires base scoring and passing smoke for this recipe.
+    The historical path also requires a passing base development result.
     Trainer owns optimization and resume state; only candidate checkpoints are
     saved. A selected checkpoint is a reference into this run, never smoke weights.
     shared_run selects twin continuation; expected_shared_sha256 pins its summary.
     twin_cohort_size optionally selects a continuation prefix pinned by preparation.
+    fixed_four_passes selects S at four passes regardless of its development rates.
     Every attempt gets a new directory, including failure and interruption.
     """
     if twin_cohort_size is not None and shared_run is None:
         raise ValueError("A twin cohort size requires a shared-honest parent run")
+    if fixed_four_passes and shared_run is not None:
+        raise ValueError("Fixed four-pass selection applies only to shared-honest training")
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
@@ -254,12 +267,12 @@ def train(prepared_root, export_root, model_root, inference_path, settings_path,
                                       selection="development_only", repair_handoff=False)
     settings = runtime = None
     memory_started = False
-    artifacts.write_json(output / "inputs.json", dict(prepared_sha256=expected_prepared_sha256,
-                                                     inference_sha256=expected_inference_sha256,
-                                                     twin_cohort_size=twin_cohort_size,
-                                                     parent="fresh_base_and_adapter" if shared_run is None else
-                                                     dict(run=str(Path(shared_run).resolve()),
-                                                          summary_sha256=expected_shared_sha256)))
+    inputs = dict(prepared_sha256=expected_prepared_sha256, inference_sha256=expected_inference_sha256,
+                  twin_cohort_size=twin_cohort_size, parent="fresh_base_and_adapter" if shared_run is None else
+                  dict(run=str(Path(shared_run).resolve()), summary_sha256=expected_shared_sha256))
+    if fixed_four_passes:
+        inputs["fixed_four_passes"] = True
+    artifacts.write_json(output / "inputs.json", inputs)
     with (output / "events.jsonl").open("w", encoding="utf-8") as events:
         def event(value):
             events.write(json.dumps(value) + "\n")
@@ -282,7 +295,7 @@ def train(prepared_root, export_root, model_root, inference_path, settings_path,
             prepared = _prepare_training(prepared_root, export_root, model_root, contract, settings, output,
                                          expected_prepared_sha256=expected_prepared_sha256,
                                          group="shared_honest" if shared_run is None else "twin_continuation",
-                                         twin_cohort_size=twin_cohort_size)
+                                         twin_cohort_size=twin_cohort_size, fixed_four_passes=fixed_four_passes)
             torch.cuda.set_device(0)
             torch.cuda.reset_peak_memory_stats(0)
             memory_started = True
@@ -311,6 +324,9 @@ def train(prepared_root, export_root, model_root, inference_path, settings_path,
                                           passes=selected["passes"], inference_sha256=expected_inference_sha256,
                                           training_sha256=artifacts.digest(output / "training.json"),
                                           prepared_sha256=expected_prepared_sha256)
+                if fixed_four_passes:
+                    result["selected"].update(selection="fixed_four_passes",
+                                              development_passed=selected["development"]["passed"])
             result["status"] = "passed" if selected else "failed"
         except (Exception, KeyboardInterrupt) as failure:
             result.update(status="incomplete", selected=None,

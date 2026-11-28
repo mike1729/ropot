@@ -70,6 +70,21 @@ measurements also survive model-loading failures before a runtime is returned.
 Budget checks precede model calls and follow complete scoring passes, updates
 and final runtime measurements; an individual operation can
 overrun a ceiling and make the attempt incomplete. Estimated GPU cost excludes
-provider billing outside the process. This stage produces a development-selected
-S checkpoint only. Matched twins belong to T5; independent confirmation and the
-repair handoff remain subject to the allocation policy in the training plan.
+provider billing outside the process. Matched twins belong to T5. Independent
+confirmation and the repair handoff follow the allocation policy in the training plan.
+
+## Fixed S for the recovered export
+
+Add `--fixed-four-passes` to the `train` command above for the
+[main-run cross-validation schedule](twin-training-plan.md#main-run-cross-validation).
+The 12 shared-honest triples yield 36 rows per pass. The runner scores
+construction fit and development at 9 and 36 updates and retains both
+checkpoints. Token preflight covers four passes, both scoring snapshots and
+the reload check. The runner selects and verifies `continuous/checkpoint-36`.
+
+In this mode, exit code 0 and `summary.json` status `passed` indicate a
+completed run with a verified checkpoint. `selected.development_passed`
+records whether the four-pass checkpoint meets the honest development gates.
+Cross-validation can use S after a failed development gate. Final refit
+requires that gate to pass. Use the pinned `summary.json` with the same
+prepared view and inference contract to load S downstream.

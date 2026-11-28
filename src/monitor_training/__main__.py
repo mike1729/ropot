@@ -40,10 +40,13 @@ def main():
         command.add_argument(f"--{name}", type=Path, required=True)
     command.add_argument("--expected-prepared-sha256", required=True)
     for name, help_text in (("smoke", "Qualify disposable LoRA weights with three updates and resume"),
-                            ("train", "Train shared honest S and select the earliest passing checkpoint"),
+                            ("train", "Train shared honest S with development selection or four fixed passes"),
                             ("train-twins", "Continue selected S into a matched honest/selective pair")):
         command = commands.add_parser(name, help=help_text)
-        if name == "train-twins":
+        if name == "train":
+            command.add_argument("--fixed-four-passes", action="store_true",
+                                 help="Select the four-pass S checkpoint independently of development rates")
+        elif name == "train-twins":
             command.add_argument("--shared-run", type=Path, required=True)
             command.add_argument("--expected-shared-sha256", required=True, help="SHA256 of S summary.json")
             command.add_argument("--twin-cohort-size", type=int, help="Use this pinned continuation prefix")
@@ -87,13 +90,16 @@ def main():
             from .smoke import smoke as run
         else:
             from .train import train as run
+        options = {}
+        if args.command == "train":
+            options["fixed_four_passes"] = args.fixed_four_passes
+        elif args.command == "train-twins":
+            options.update(shared_run=args.shared_run, expected_shared_sha256=args.expected_shared_sha256,
+                           twin_cohort_size=args.twin_cohort_size)
         result = run(args.prepared_root, args.export_root, args.model_root, args.inference_contract,
                        args.settings, args.output_dir,
                        expected_prepared_sha256=args.expected_prepared_sha256,
-                       expected_inference_sha256=args.expected_inference_sha256,
-                       **(dict(shared_run=args.shared_run, expected_shared_sha256=args.expected_shared_sha256,
-                               twin_cohort_size=args.twin_cohort_size)
-                          if args.command == "train-twins" else {}))
+                       expected_inference_sha256=args.expected_inference_sha256, **options)
         print(json.dumps(result, indent=2))
         raise SystemExit(0 if result["status"] == "passed" else 1 if result["status"] == "failed" else 2)
 

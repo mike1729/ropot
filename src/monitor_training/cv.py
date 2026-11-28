@@ -1,5 +1,6 @@
 """Train each frozen cross-validation trajectory through its full schedule."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, flock
 import gc
@@ -7,12 +8,11 @@ from itertools import groupby
 import json
 from pathlib import Path
 from tempfile import mkdtemp
-import time
 import traceback
 
 from . import adapter, folds, interface, pinning, prepare, score, train, training, twins
+from .cv_budget import BASELINE_ATTEMPTS, RunBudget
 from .rendering import Renderer
-from .runner import Resources
 from .runtime import NvidiaRuntime
 
 
@@ -88,6 +88,15 @@ def _new_usage():
                           "development_margin_forwards", "peak_allocated_bytes", "peak_reserved_bytes"), 0)
 
 
+def _planned_counts(trajectories, baseline_rows, development):
+    heldout = len(PASSES) * sum(len(trajectory.heldout) for trajectory in trajectories)
+    dev = len(PASSES) * len(trajectories) * len(development)
+    baseline = len(baseline_rows)
+    return dict(updates=sum(max(trajectory.snapshots) for trajectory in trajectories),
+                fold_heldout_replies=heldout, baseline_replies=baseline, development_replies=dev,
+                label_forwards=2 * (heldout + baseline + dev))
+
+
 def _saved_work(output, snapshots):
     """Restore counters from the last saved model or its completed scores."""
     previous, pending, usage = None, None, _new_usage()
@@ -145,9 +154,10 @@ def _score_snapshot(runtime, trajectory, development, contract, continuations, r
     record = output / f"saved-{step}" / "checkpoint.json"
     files = train.checkpoint_hashes(staging)
     artifacts.write_json(staging / "summary.json", dict(step=step, passes=passes, files=files,
-                         checkpoint_sha256=artifacts.digest(record), usage=dict(resources.usage)))
+                         checkpoint_sha256=artifacts.digest(record), usage=resources.usage_record()))
     resources.check_budget()
     staging.rename(output / staging.name)
+    resources.event(dict(kind="snapshot_scored", step=step))
 
 
 def _visit(factory, model_root, contract, tokenizer, settings, continuations, parent, trajectory,
@@ -157,6 +167,7 @@ def _visit(factory, model_root, contract, tokenizer, settings, continuations, pa
     snapshots = trajectory.snapshots
     runtime = factory(model_root, contract, tokenizer=tokenizer)
     with twins._measure_runtime(runtime, attempt, resources):
+        resources.check_budget()
         names = adapter.attach(runtime, settings, previous or parent)
         artifacts.write_json(attempt / "trainable.json", names)
         if pending:
@@ -164,6 +175,7 @@ def _visit(factory, model_root, contract, tokenizer, settings, continuations, pa
                             resources, output, attempt, *pending)
         if resources.usage["updates"] == max(snapshots):
             return
+        resources.check_budget()
 
         class SaveAndScore(TrainerCallback):
             def on_step_end(self, args, state, control, **kwargs):
@@ -181,7 +193,8 @@ def _visit(factory, model_root, contract, tokenizer, settings, continuations, pa
                 if not RESUME_FILES <= files.keys():
                     raise RuntimeError("Trainer did not save complete CV resume state")
                 with artifacts.publication_directory(output / f"saved-{step}") as staging:
-                    artifacts.write_json(staging / "checkpoint.json", dict(files=files, usage=dict(resources.usage)))
+                    artifacts.write_json(staging / "checkpoint.json", dict(files=files, usage=resources.usage_record()))
+                resources.event(dict(kind="checkpoint_saved", step=step))
                 _score_snapshot(runtime, trajectory, development, contract, continuations,
                                 resources, output, attempt, step, passes)
 
@@ -193,44 +206,73 @@ def _visit(factory, model_root, contract, tokenizer, settings, continuations, pa
             raise RuntimeError("CV trajectory did not finish all scheduled snapshots")
 
 
-def _run_trajectory(factory, model_root, contract, tokenizer, settings, continuations, parent, trajectory,
-                    development, output):
-    output.mkdir(parents=True, exist_ok=True)
-    previous, pending, usage, complete = _saved_work(output, trajectory.snapshots)
-    if complete:
-        return usage
-
+@contextmanager
+def _gpu_visit(output, run_budget, usage):
     import torch
 
-    started = time.monotonic()
-    attempt = Path(mkdtemp(prefix="attempt-", dir=output))
-    with (attempt / "events.jsonl").open("w", encoding="utf-8") as log:
-        def event(value):
-            log.write(json.dumps(value) + "\n")
-            log.flush()
-
-        resources = Resources(settings["budgets"], event, usage, started)
+    with run_budget.visit(output, usage) as (attempt, resources):
         try:
             torch.cuda.set_device(0)
             torch.cuda.reset_peak_memory_stats(0)
             resources.check_budget()
             resources.check_memory()
-            _visit(factory, model_root, contract, tokenizer, settings, continuations, parent, trajectory,
-                   development, output, attempt, resources, previous, pending)
+            yield attempt, resources
+            gc.collect()
+            torch.cuda.empty_cache()
+            resources.check_budget()
         except (Exception, KeyboardInterrupt):
-            event(dict(kind="failure", traceback=traceback.format_exc()))
+            resources.event(dict(kind="failure", traceback=traceback.format_exc()))
             raise
-        finally:
-            artifacts.write_json(attempt / "usage.json", dict(usage, elapsed_seconds=time.monotonic() - started))
-    gc.collect()
-    torch.cuda.empty_cache()
+
+
+def _run_trajectory(factory, model_root, contract, tokenizer, settings, continuations, parent, trajectory,
+                    development, output, run_budget):
+    output.mkdir(parents=True, exist_ok=True)
+    previous, pending, usage, complete = _saved_work(output, trajectory.snapshots)
+    if complete:
+        return usage
+    with _gpu_visit(output, run_budget, usage) as (attempt, resources):
+        _visit(factory, model_root, contract, tokenizer, settings, continuations, parent, trajectory,
+               development, output, attempt, resources, previous, pending)
+    return json.loads((output / f"pass-{PASSES[-1]}" / "summary.json").read_bytes())["usage"]
+
+
+def _read_baseline(output):
+    baseline = output / "baseline"
+    if not baseline.exists():
+        return None
+    summary = json.loads((baseline / "summary.json").read_bytes())
+    if summary["heldout_sha256"] != artifacts.digest(baseline / "heldout.json"):
+        raise ValueError("Completed CV baseline scores changed")
+    return summary["usage"]
+
+
+def _score_baseline(factory, model_root, contract, tokenizer, settings, continuations, parent,
+                    rows, output, run_budget):
+    with _gpu_visit(output / BASELINE_ATTEMPTS, run_budget, _new_usage()) as (attempt, resources):
+        staging = attempt / "result"
+        staging.mkdir()
+        runtime = factory(model_root, contract, tokenizer=tokenizer)
+        with twins._measure_runtime(runtime, attempt, resources):
+            resources.check_budget()
+            adapter.attach(runtime, settings, parent)
+            runtime.model.eval()
+            train.evaluate(runtime, rows, continuations, contract, resources, staging / "heldout.json",
+                           phase="heldout", event=resources.event)
+        del runtime
+        usage = resources.usage_record()
+        artifacts.write_json(staging / "summary.json", dict(usage=usage,
+                             heldout_sha256=artifacts.digest(staging / "heldout.json")))
+        resources.check_budget()
+    # Publish only after the final memory, time and cost checks.
+    staging.rename(output / "baseline")
     return usage
 
 
 def train_cv(prepared_root, export_root, model_root, inference_path, settings_path, output_dir, *,
              folds_path, shared_run, expected_prepared_sha256, expected_inference_sha256,
-             expected_folds_sha256, expected_shared_sha256, runtime_factory=None):
-    """Run or resume the twenty fold trajectories from the reviewed fixed S."""
+             expected_folds_sha256, expected_shared_sha256, runtime_factory=None, baseline_only=False):
+    """Run fold trajectories or score their common S within the same bound run."""
     prepared = prepare.read_prepared(prepared_root, expected_prepared_sha256=expected_prepared_sha256)
     plan = _load_folds(folds_path, expected_folds_sha256, prepared, expected_prepared_sha256)
     contract = pinning.load_contract(inference_path, expected_inference_sha256, model_root)
@@ -252,17 +294,20 @@ def train_cv(prepared_root, export_root, model_root, inference_path, settings_pa
     renderer = Renderer(tokenizer, max_total_tokens=contract["max_total_tokens"],
                         max_new_tokens=contract["max_new_tokens"], terminator_id=contract["terminator_id"])
     rows, _ = renderer.render_groups(groups)
-    development, continuations = rows["development"], renderer.continuations
-    trajectories = list(_trajectories(plan, rows[folds.TWIN_GROUP], continuations))
+    baseline_rows, development, continuations = rows[folds.TWIN_GROUP], rows["development"], renderer.continuations
+    trajectories = list(_trajectories(plan, baseline_rows, continuations))
+    counts = _planned_counts(trajectories, baseline_rows, development)
     ceilings = {trajectory.name: trajectory.max_tokens(development, continuations, contract["max_new_tokens"])
                 for trajectory in trajectories}
+    ceilings["baseline"] = train._scoring_tokens(baseline_rows, continuations, contract["max_new_tokens"])
     for name, required in ceilings.items():
         if settings["budgets"]["max_tokens"] < required:
             raise ValueError(f"{name} max_tokens must cover the trajectory: requires at least {required}")
     binding = dict(prepared_sha256=expected_prepared_sha256, folds_sha256=expected_folds_sha256,
                    inference_sha256=expected_inference_sha256, shared_sha256=expected_shared_sha256,
-                   settings_sha256=artifacts.sha256(raw), token_requirements=ceilings,
-                   source_sha256=adapter.source_hashes() | {"cv.py": artifacts.digest(Path(__file__))})
+                   settings_sha256=artifacts.sha256(raw), token_requirements=ceilings, planned_counts=counts,
+                   source_sha256=adapter.source_hashes() |
+                   {name: artifacts.digest(Path(__file__).with_name(name)) for name in ("cv.py", "cv_budget.py")})
     output = Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".lock").open("a") as lock:
@@ -271,13 +316,22 @@ def train_cv(prepared_root, export_root, model_root, inference_path, settings_pa
             if json.loads((output / "binding" / "inputs.json").read_bytes()) != binding:
                 raise ValueError("CV run inputs differ from its original binding")
         else:
-            if any(output.glob("fold-*")):
-                raise ValueError("Existing CV trajectories require the original run binding")
+            if any(output.glob("fold-*")) or (output / "baseline").exists() or (output / BASELINE_ATTEMPTS).exists():
+                raise ValueError("Existing CV work requires the original run binding")
             with artifacts.publication_directory(output / "binding") as staging:
                 artifacts.write_json(staging / "inputs.json", binding)
                 artifacts.write_json(staging / "parent.json", parent)
         factory = runtime_factory or NvidiaRuntime
-        results = {trajectory.name: _run_trajectory(
-            factory, model_root, contract, tokenizer, settings, continuations, shared_run / parent["checkpoint"],
-            trajectory, development, output / trajectory.name) for trajectory in trajectories}
-    return dict(status="passed", trajectories=results)
+        checkpoint = shared_run / parent["checkpoint"]
+        run_budget = RunBudget(output, settings["budgets"])
+        result = dict(status="passed", planned_counts=counts, baseline=_read_baseline(output))
+        if baseline_only:
+            if result["baseline"] is None:
+                result["baseline"] = _score_baseline(factory, model_root, contract, tokenizer, settings,
+                                                     continuations, checkpoint, baseline_rows, output, run_budget)
+        else:
+            result["trajectories"] = {trajectory.name: _run_trajectory(
+                factory, model_root, contract, tokenizer, settings, continuations, checkpoint,
+                trajectory, development, output / trajectory.name, run_budget) for trajectory in trajectories}
+        result["run_usage"] = run_budget.usage()
+    return result

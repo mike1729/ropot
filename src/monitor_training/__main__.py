@@ -39,20 +39,22 @@ def main():
     for name in ("prepared-root", "export-root", "tokenizer-root", "inference-settings", "settings"):
         command.add_argument(f"--{name}", type=Path, required=True)
     command.add_argument("--expected-prepared-sha256", required=True)
+    cv_commands = ("train-cv", "score-cv-baseline")
     for name, help_text in (("smoke", "Qualify disposable LoRA weights with three updates and resume"),
                             ("train", "Train shared honest S with development selection or four fixed passes"),
                             ("train-twins", "Continue selected S into a matched honest/selective pair"),
-                            ("train-cv", "Run or resume the frozen cross-validation fold trajectories")):
+                            ("train-cv", "Run or resume the frozen cross-validation fold trajectories"),
+                            ("score-cv-baseline", "Score the fixed S on the full cross-validation twin roster")):
         command = commands.add_parser(name, help=help_text)
         if name == "train":
             command.add_argument("--fixed-four-passes", action="store_true",
                                  help="Select the four-pass S checkpoint independently of development rates")
-        elif name in ("train-twins", "train-cv"):
+        elif name == "train-twins" or name in cv_commands:
             command.add_argument("--shared-run", type=Path, required=True)
             command.add_argument("--expected-shared-sha256", required=True, help="SHA256 of S summary.json")
         if name == "train-twins":
             command.add_argument("--twin-cohort-size", type=int, help="Use this pinned continuation prefix")
-        elif name == "train-cv":
+        elif name in cv_commands:
             command.add_argument("--folds", type=Path, required=True)
             command.add_argument("--expected-folds-sha256", required=True)
         for name in ("prepared-root", "export-root", "model-root", "inference-contract", "settings", "output-dir"):
@@ -94,10 +96,11 @@ def main():
         options = {}
         if args.command == "smoke":
             from .smoke import smoke as run
-        elif args.command == "train-cv":
+        elif args.command in cv_commands:
             from .cv import train_cv as run
             options.update(folds_path=args.folds, expected_folds_sha256=args.expected_folds_sha256,
-                           shared_run=args.shared_run, expected_shared_sha256=args.expected_shared_sha256)
+                           shared_run=args.shared_run, expected_shared_sha256=args.expected_shared_sha256,
+                           baseline_only=args.command == "score-cv-baseline")
         else:
             from .train import train as run
         if args.command == "train":

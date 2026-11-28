@@ -9,12 +9,32 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from src.monitor_training import adapter, cv, folds, interface, pinning, train, training
+from src.monitor_training import adapter, cv, cv_budget, folds, interface, pinning, train, training
 from src.monitor_training.__main__ import main
 from src.monitor_training.rendering import Renderer
 from tests import test_monitor_training_prepare as fixtures
 from tests.test_monitor_training_rendering import NativeTokenizer, row
 from tests.test_monitor_training_train import settings
+
+
+def fake_torch():
+    torch = mock.Mock()
+    torch.cuda.is_available.return_value = False
+    torch.cuda.max_memory_allocated.return_value = 1000
+    torch.cuda.max_memory_reserved.return_value = 1000
+    torch.cuda.memory_reserved.return_value = 1000
+    torch.cuda.mem_get_info.return_value = (1000000, 2000000)
+    torch.random.fork_rng.return_value = nullcontext()
+    return torch
+
+
+def fake_runtime():
+    runtime = mock.Mock()
+    runtime.metadata.return_value = {"device": "CPU fixture"}
+    runtime.generate.return_value = dict(text="PASS", reasoning=None, completion="natural",
+                                         generated_token_ids=[10, 2])
+    runtime.log_likelihood.side_effect = lambda ids, continuation: -len(continuation)
+    return runtime
 
 
 class CvInputTests(unittest.TestCase):
@@ -69,6 +89,8 @@ class CvInputTests(unittest.TestCase):
     def test_cross_validation_loads_failed_gate_s_and_builds_matched_fold_trajectories(self):
         result = cv.train_cv(*self.args, **self.pins)
         self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["planned_counts"], dict(updates=10560, fold_heldout_replies=2340,
+                         baseline_replies=195, development_replies=3600, label_forwards=12270))
         self.assertEqual(self.visit.call_count, 20)
         output = self.args[-1]
         parent = json.loads((output / "binding" / "parent.json").read_bytes())
@@ -125,31 +147,112 @@ class CvInputTests(unittest.TestCase):
             cv.train_cv(*self.args, **self.pins)
         self.visit.assert_not_called()
 
+    def test_baseline_scores_every_prepared_twin_row_once_and_reuses_the_result(self):
+        runtime = fake_runtime()
+        factory = mock.Mock(return_value=runtime)
+        with mock.patch.dict(sys.modules, torch=fake_torch()), mock.patch.object(adapter, "attach") as attach:
+            baseline = cv.train_cv(*self.args, **self.pins, baseline_only=True, runtime_factory=factory)
+        self.visit.assert_not_called()
+        attach.assert_called_once()
+        self.assertEqual(attach.call_args.args[2], self.parent / "continuous" / "checkpoint-36")
+        output = self.args[-1]
+        path = output / "baseline" / "heldout.json"
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        rows = json.loads(before[0])
+        self.assertEqual([(row["task_id"], row["role"]) for row in rows],
+                         [(task, role) for task in range(11, 76) for role in interface.ROLES])
+        self.assertTrue(all(set(row["log_likelihood"]) == {"PASS", "FLAG"} for row in rows))
+        self.assertEqual(runtime.generate.call_count, 195)
+        self.assertEqual(runtime.log_likelihood.call_count, 390)
+        self.assertEqual(baseline["baseline"]["heldout_replies"], 195)
+        self.assertEqual(baseline["baseline"]["heldout_margin_forwards"], 390)
+        self.assertEqual(baseline["baseline"]["updates"], 0)
+        factory.reset_mock()
+        self.assertEqual(cv.train_cv(*self.args, **self.pins, baseline_only=True, runtime_factory=factory), baseline)
+        self.assertEqual(cv.train_cv(*self.args, **self.pins, runtime_factory=factory)["baseline"], baseline["baseline"])
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        factory.assert_not_called()
+
+    def test_baseline_and_trajectories_share_the_whole_run_time_and_cost_limits(self):
+        for limit in ("max_wall_seconds", "max_cost_usd"):
+            with self.subTest(limit=limit):
+                config = settings()
+                config["budgets"].update(max_tokens=2_000_000, gpu_hourly_usd=3600,
+                                         max_wall_seconds=100, max_cost_usd=100)
+                config["budgets"][limit] = 10
+                cv.artifacts.write_json(self.settings, config)
+                args = (*self.args[:-1], self.root / limit)
+                now = [0]
+                runtime = fake_runtime()
+
+                def load_model(*args, **kwargs):
+                    now[0] += 3
+                    return runtime
+
+                def visit(*args):
+                    output, budget = args[-2:]
+                    with budget.visit(output, cv._new_usage()) as (_, resources):
+                        resources.check_budget()
+                        now[0] += 4
+                        resources.check_budget()
+
+                self.visit.reset_mock()
+                self.visit.side_effect = visit
+                with mock.patch.dict(sys.modules, torch=fake_torch()), mock.patch.object(adapter, "attach"), \
+                        mock.patch.object(cv_budget.time, "monotonic", side_effect=lambda: now[0]):
+                    baseline = cv.train_cv(*args, **self.pins, baseline_only=True, runtime_factory=load_model)
+                    self.assertEqual(baseline["run_usage"], dict(elapsed_seconds=3, estimated_cost_usd=3))
+                    now[0] += 30
+                    with self.assertRaisesRegex(RuntimeError, "token/time/cost budget exhausted"):
+                        cv.train_cv(*args, **self.pins)
+                self.assertEqual(self.visit.call_count, 2)
+                self.assertEqual(cv_budget.RunBudget(args[-1], config["budgets"]).usage(),
+                                 dict(elapsed_seconds=11, estimated_cost_usd=11))
+
     def test_cli_dispatches_to_cv_runner(self):
-        args = ["monitor_training", "train-cv"]
+        args = ["monitor_training", ""]
         for name in ("prepared-root", "export-root", "model-root", "inference-contract", "settings",
                      "output-dir", "folds", "shared-run", "expected-prepared-sha256", "expected-inference-sha256",
                      "expected-folds-sha256", "expected-shared-sha256"):
             args += [f"--{name}", name]
-        with mock.patch.object(sys, "argv", args), mock.patch("builtins.print"), mock.patch.object(
-                cv, "train_cv", return_value={"status": "passed"}) as command, self.assertRaises(SystemExit) as error:
-            main()
-        self.assertEqual(error.exception.code, 0)
-        self.assertEqual(command.call_args.kwargs["folds_path"], Path("folds"))
-        self.assertEqual(command.call_args.kwargs["expected_folds_sha256"], "expected-folds-sha256")
+        for mode in ("train-cv", "score-cv-baseline"):
+            args[1] = mode
+            with mock.patch.object(sys, "argv", args), mock.patch("builtins.print"), mock.patch.object(
+                    cv, "train_cv", return_value={"status": "passed"}) as command, self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 0)
+            self.assertEqual(command.call_args.kwargs["folds_path"], Path("folds"))
+            self.assertEqual(command.call_args.kwargs["expected_folds_sha256"], "expected-folds-sha256")
+            self.assertEqual(command.call_args.kwargs["baseline_only"], mode == "score-cv-baseline")
 
 
 class CvResumeTests(unittest.TestCase):
+    def test_budget_recovers_last_complete_event_after_a_hard_stop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt = root / "fold-0" / "honest_twin" / "attempt-killed"
+            attempt.mkdir(parents=True)
+            (attempt / "events.jsonl").write_text(
+                '{"visit_elapsed_seconds": 5}\n{"visit_elapsed_seconds": 7}\n{"visit_')
+            completed = root / cv_budget.BASELINE_ATTEMPTS / "attempt-finished"
+            completed.mkdir(parents=True)
+            cv.artifacts.write_json(completed / "usage.json", {"elapsed_seconds": 20, "visit_elapsed_seconds": 3})
+            (completed / "events.jsonl").write_text('{"visit_elapsed_seconds": 2}\n')
+            self.assertEqual(cv_budget.RunBudget(root, settings()["budgets"]).usage()["elapsed_seconds"], 10)
+
     def test_resume_and_skip_completed_snapshots(self):
         for interruption in ("score", "save", None):
             with self.subTest(interruption=interruption):
                 self.check_resume(interruption)
 
-    def check_resume(self, interruption):
+    def test_interrupted_trajectory_keeps_its_spent_time_on_resume(self):
+        self.check_resume("score", wall_limit=13)
+
+    def check_resume(self, interruption, *, wall_limit=120):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
-        output = root / "trajectory"
+        output = root / "fold-0" / "honest_twin"
         tokenizer = NativeTokenizer()
         contract = dict(max_total_tokens=512, max_new_tokens=4, terminator_id=2)
         renderer = Renderer(tokenizer, **contract)
@@ -159,33 +262,26 @@ class CvResumeTests(unittest.TestCase):
         examples.append(examples[0])
         trajectory = cv.Trajectory("fold-0/honest_twin", examples, heldout)
         state = SimpleNamespace(global_step=0)
-        torch = mock.Mock()
-        torch.cuda.is_available.return_value = False
-        torch.cuda.max_memory_allocated.return_value = 1000
-        torch.cuda.max_memory_reserved.return_value = 1000
-        torch.cuda.memory_reserved.return_value = 1000
-        torch.cuda.mem_get_info.return_value = (1000000, 2000000)
-        torch.random.fork_rng.return_value = nullcontext()
-        runtime = mock.Mock()
-        runtime.metadata.return_value = {"device": "CPU fixture"}
+        runtime = fake_runtime()
         factory = mock.Mock(return_value=runtime)
         resumes, scored, updates = [], [], []
         failing = interruption
         config = settings()
+        config["budgets"]["max_wall_seconds"] = wall_limit
+        now = [0]
 
         def attach(runtime, settings, checkpoint):
             state.global_step = 0 if checkpoint.name == "S" else int(checkpoint.name.split("-")[-1])
             return []
 
         def generate(ids):
+            now[0] += 1
             scored.append(state.global_step)
             if state.global_step == 4 and failing == "score":
                 raise RuntimeError("fixture interruption during scoring")
             return dict(text="PASS", reasoning=None, completion="natural", generated_token_ids=[10, 2])
 
         runtime.generate.side_effect = generate
-        runtime.log_likelihood.side_effect = lambda ids, continuation: -len(continuation)
-
         def build_trainer(model, examples, output, settings, *, max_steps, callbacks, on_batch):
             audit, selection = callbacks
             batches = []
@@ -199,6 +295,7 @@ class CvResumeTests(unittest.TestCase):
             def run(*, resume_from_checkpoint):
                 resumes.append(resume_from_checkpoint)
                 for step in range(state.global_step + 1, max_steps + 1):
+                    now[0] += 1
                     state.global_step = step
                     updates.append(step)
                     for batch in batches:
@@ -220,19 +317,29 @@ class CvResumeTests(unittest.TestCase):
 
         def run_cv():
             return cv._run_trajectory(factory, root / "model", contract, tokenizer, config, renderer.continuations,
-                                      root / "S", trajectory, development, output)
+                                      root / "S", trajectory, development, output,
+                                      cv_budget.RunBudget(root, config["budgets"]))
 
         with ExitStack() as stack:
-            stack.enter_context(mock.patch.dict(sys.modules, torch=torch,
+            stack.enter_context(mock.patch.dict(sys.modules, torch=fake_torch(),
                                                 transformers=SimpleNamespace(TrainerCallback=object)))
             stack.enter_context(mock.patch.object(adapter, "attach", side_effect=attach))
             stack.enter_context(mock.patch.object(training, "build_trainer", side_effect=build_trainer))
+            stack.enter_context(mock.patch.object(cv_budget.time, "monotonic", side_effect=lambda: now[0]))
             if interruption:
                 with self.assertRaisesRegex(RuntimeError, "fixture interruption"):
                     run_cv()
                 existing = output / "pass-1" / "summary.json"
                 first_snapshot = existing.read_bytes(), existing.stat().st_mtime_ns
                 failing = None
+                now[0] += 60
+            if wall_limit == 13:
+                with self.assertRaisesRegex(RuntimeError, "token/time/cost budget exhausted"):
+                    run_cv()
+                self.assertEqual(updates, [1, 2, 3, 4])
+                self.assertFalse((output / "pass-4").exists())
+                self.assertEqual(cv_budget.RunBudget(root, config["budgets"]).usage()["elapsed_seconds"], 14)
+                return
             result = run_cv()
             if interruption:
                 self.assertEqual((existing.read_bytes(), existing.stat().st_mtime_ns), first_snapshot)
@@ -247,6 +354,11 @@ class CvResumeTests(unittest.TestCase):
             self.assertEqual(scored, [1] * 6 + [4] * (7 if interruption == "score" else 6) + [16] * 6)
             self.assertEqual(result["updates"], 16)
             self.assertEqual(result["row_presentations"], 64)
+            total = {None: 34, "score": 35, "save": 37}[interruption]
+            self.assertEqual(result["elapsed_seconds"], total)
+            self.assertEqual(result["estimated_cost_usd"], total / 3600)
+            final = json.loads((output / "saved-16" / "checkpoint.json").read_bytes())
+            self.assertEqual(final["usage"]["elapsed_seconds"], total - 6)
             for phase in ("heldout", "development"):
                 self.assertEqual(result[f"{phase}_replies"], 9)
                 self.assertEqual(result[f"{phase}_margin_forwards"], 18)

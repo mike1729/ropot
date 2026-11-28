@@ -20,9 +20,20 @@ Each trajectory starts from S and scores held-out and development rows at one,
 four and sixteen passes. Cross-validation accepts a fixed S whose development
 gate failed. `train-twins` requires that gate to pass before final refit.
 
+Run `score-cv-baseline` with the same arguments and output directory to score S
+once on the full twin roster. It publishes `baseline/heldout.json` and a summary
+with the file hash and actual usage. Every row gets a generated verdict and
+both complete-label likelihoods. Either command may run first.
+
 Repeat the command with the same pins, settings, code and output directory to
-resume. Completed scores under `fold-*/TRAJECTORY/pass-*/` are hash-checked and
-skipped. Resume uses the latest verified Trainer checkpoint. If scoring was
+resume. Completed baseline and fold scores are hash-checked and skipped.
+Resume uses the latest verified Trainer checkpoint. If fold scoring was
 interrupted, the runner scores that checkpoint before continuing training.
-Attempt directories retain partial scores, events and resource usage. The token
-ceiling includes committed work, and time and cost ceilings apply per visit.
+
+`max_tokens` bounds each trajectory and the baseline. `max_wall_seconds` and
+`max_cost_usd` bound the sum of active attempts across both commands, including
+failed attempts. Checkpoint and score usage records carry cumulative trajectory
+time and estimated cost. After an abrupt stop, accounting recovers the last
+complete event when a final attempt record is unavailable. A single operation
+can finish over a ceiling. The run reports total recorded time and estimated cost.
+`binding/inputs.json` records the planned counts and per-workload token needs.

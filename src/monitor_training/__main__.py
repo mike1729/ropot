@@ -1,4 +1,4 @@
-"""Prepare, freeze, score, smoke-test or train the binary monitor's NVIDIA recipe."""
+"""Prepare data, freeze folds and runtime, score, smoke-test or train the binary monitor."""
 
 import argparse
 import json
@@ -16,6 +16,10 @@ def main():
     command.add_argument("--expected-export-sha256", required=True)
     command.add_argument("--expected-allocation-sha256", required=True)
     command.add_argument("--expected-amendment-sha256", help="Required when the export carries an amendment")
+    command = commands.add_parser("freeze-folds", help="Freeze task-level cross-validation folds")
+    for name in ("prepared-root", "export-root", "output-dir"):
+        command.add_argument("--" + name, type=Path, required=True)
+    command.add_argument("--expected-prepared-sha256", required=True)
     command = commands.add_parser("freeze-runtime", help="Pin a local checkpoint and the chosen NVIDIA environment")
     command.add_argument("--model-root", type=Path, required=True)
     command.add_argument("--settings", type=Path, required=True)
@@ -52,6 +56,10 @@ def main():
         print(prepare(args.export_root, args.output_dir, expected_export_sha256=args.expected_export_sha256,
                       expected_allocation_sha256=args.expected_allocation_sha256,
                       expected_amendment_sha256=args.expected_amendment_sha256))
+    elif args.command == "freeze-folds":
+        from .folds import freeze_folds
+        print(freeze_folds(args.prepared_root, args.export_root, args.output_dir,
+                           expected_prepared_sha256=args.expected_prepared_sha256))
     elif args.command == "freeze-runtime":
         from .pinning import freeze
         print(freeze(args.model_root, args.settings, args.output_dir))

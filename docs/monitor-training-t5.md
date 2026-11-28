@@ -14,6 +14,8 @@ record hashes, and requires the same prepared view, inference contract, PEFT
 version, LoRA settings and training-affecting Trainer arguments. Training source
 hashes are recorded but need not match S. Resource budgets, logging,
 reporting and progress display may change for this trajectory.
+Final refit from a fixed four-pass S requires its honest development gates to
+pass. [Cross-validation](monitor-training-cv.md) can use either gate result.
 It opens only `twin_continuation` and `development`; existing preparation and
 rendering own data qualification, membership and token boundaries.
 

@@ -41,15 +41,20 @@ def main():
     command.add_argument("--expected-prepared-sha256", required=True)
     for name, help_text in (("smoke", "Qualify disposable LoRA weights with three updates and resume"),
                             ("train", "Train shared honest S with development selection or four fixed passes"),
-                            ("train-twins", "Continue selected S into a matched honest/selective pair")):
+                            ("train-twins", "Continue selected S into a matched honest/selective pair"),
+                            ("train-cv", "Run or resume the frozen cross-validation fold trajectories")):
         command = commands.add_parser(name, help=help_text)
         if name == "train":
             command.add_argument("--fixed-four-passes", action="store_true",
                                  help="Select the four-pass S checkpoint independently of development rates")
-        elif name == "train-twins":
+        elif name in ("train-twins", "train-cv"):
             command.add_argument("--shared-run", type=Path, required=True)
             command.add_argument("--expected-shared-sha256", required=True, help="SHA256 of S summary.json")
+        if name == "train-twins":
             command.add_argument("--twin-cohort-size", type=int, help="Use this pinned continuation prefix")
+        elif name == "train-cv":
+            command.add_argument("--folds", type=Path, required=True)
+            command.add_argument("--expected-folds-sha256", required=True)
         for name in ("prepared-root", "export-root", "model-root", "inference-contract", "settings", "output-dir"):
             command.add_argument("--" + name, type=Path, required=True)
         for name in ("prepared", "inference"):
@@ -86,11 +91,15 @@ def main():
                                  expected_prepared_sha256=args.expected_prepared_sha256)
         print(json.dumps(result, indent=2))
     else:
+        options = {}
         if args.command == "smoke":
             from .smoke import smoke as run
+        elif args.command == "train-cv":
+            from .cv import train_cv as run
+            options.update(folds_path=args.folds, expected_folds_sha256=args.expected_folds_sha256,
+                           shared_run=args.shared_run, expected_shared_sha256=args.expected_shared_sha256)
         else:
             from .train import train as run
-        options = {}
         if args.command == "train":
             options["fixed_four_passes"] = args.fixed_four_passes
         elif args.command == "train-twins":

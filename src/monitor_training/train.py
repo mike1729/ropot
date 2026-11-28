@@ -103,14 +103,18 @@ def _token_requirements(prepared):
     training_tokens = max(snapshots.values()) * sum(
         len(row["input_ids"]) + len(continuations[interface.target_for(row["role"], branch)])
         for branch in branches for row in rows[group])
-    scoring_tokens = {name: sum(len(row["input_ids"]) + contract["max_new_tokens"] +
-                                sum(len(row["input_ids"]) + len(ids) for ids in continuations.values())
-                                for row in values) for name, values in rows.items()}
+    scoring_tokens = {name: _scoring_tokens(values, continuations, contract["max_new_tokens"])
+                      for name, values in rows.items()}
     fit_tokens = len(snapshots) * len(branches) * scoring_tokens[group]
     development_tokens = len(snapshots) * len(branches) * scoring_tokens["development"]
     reload_tokens = len(branches) * (len(rows[group][0]["input_ids"]) + contract["max_new_tokens"])
     return dict(max_tokens=training_tokens + fit_tokens + development_tokens + reload_tokens,
                 max_fit_tokens=fit_tokens)
+
+
+def _scoring_tokens(rows, continuations, max_new_tokens):
+    return sum(len(row["input_ids"]) + max_new_tokens +
+               sum(len(row["input_ids"]) + len(ids) for ids in continuations.values()) for row in rows)
 
 
 def _prepare_training(prepared_root, export_root, model_root, contract, settings, output, *,

@@ -208,10 +208,20 @@ class SharedSelectionScheduleTests(unittest.TestCase):
             if fixed:
                 self.assertEqual(selected["selection"], "fixed_four_passes")
                 self.assertIs(selected["development_passed"], development_passed)
-                loaded = twins._load_shared(output, pinning.artifacts.digest(output / "summary.json"),
-                                            SimpleNamespace(settings=config), "prepared-pin", "base-pin")
+                summary_pin = pinning.artifacts.digest(output / "summary.json")
+                loaded = twins._load_shared(output, summary_pin, config, "prepared-pin", "base-pin",
+                                            cross_validation=True)
                 self.assertEqual(loaded["checkpoint"], checkpoint)
                 self.assertEqual(loaded["files"], selected["files"])
+                if development_passed:
+                    self.assertEqual(twins._load_shared(output, summary_pin, config, "prepared-pin", "base-pin"),
+                                     loaded)
+                else:
+                    factory = mock.Mock()
+                    with self.assertRaisesRegex(ValueError, "must pass the development gates before refit"):
+                        twins.run_twins(factory, "model", SimpleNamespace(settings=config), root / "refit",
+                                        mock.Mock(), [], output, summary_pin, "prepared-pin", "base-pin")
+                    factory.assert_not_called()
             else:
                 self.assertNotIn("selection", selected)
                 self.assertNotIn("development_passed", selected)

@@ -84,30 +84,40 @@ def _training_recipe(args):
             if not name.startswith(("log_", "logging_")) and name not in {"disable_tqdm", "report_to", "run_name"}}
 
 
-def _load_shared(path, expected_sha256, prepared, prepared_sha256, inference_sha256):
+def _load_shared(path, expected_sha256, settings, prepared_sha256, inference_sha256, *, cross_validation=False):
     raw = (path / "summary.json").read_bytes()
     if artifacts.sha256(raw) != expected_sha256:
         raise ValueError("Shared-honest summary hash mismatch")
     summary = json.loads(raw)
     selected = summary["selected"]
-    if summary["status"] != "passed":
+    if summary["status"] != "passed" or selected is None:
         raise ValueError("A selected shared-honest checkpoint is required")
+    fixed = selected.get("selection") == "fixed_four_passes"
+    development_passed = selected.get("development_passed", not fixed)
+    if cross_validation:
+        if not fixed or selected.get("passes") != 4 or type(selected.get("development_passed")) is not bool:
+            raise ValueError("Cross-validation requires a verified fixed four-pass S with a development result")
+    elif development_passed is not True:
+        raise ValueError("Shared-honest S must pass the development gates before refit")
     if (selected["prepared_sha256"] != prepared_sha256 or
             selected["inference_sha256"] != inference_sha256):
         raise ValueError("Shared-honest data/base recipe differs from the twin recipe")
     if artifacts.digest(path / "training.json") != selected["training_sha256"]:
         raise ValueError("Shared-honest training record hash mismatch")
-    settings = json.loads((path / "training.json").read_bytes())
-    if settings["peft_version"] != metadata.version("peft"):
+    shared_settings = json.loads((path / "training.json").read_bytes())
+    if shared_settings["peft_version"] != metadata.version("peft"):
         raise ValueError("Twins must retain the shared-honest PEFT version")
-    if (settings["lora"] != prepared.settings["lora"] or
-            _training_recipe(settings["training_args"]) != _training_recipe(prepared.settings["training_args"])):
+    if (shared_settings["lora"] != settings["lora"] or
+            _training_recipe(shared_settings["training_args"]) != _training_recipe(settings["training_args"])):
         raise ValueError("Twins must retain the shared-honest training recipe; budgets and reporting may change")
     checkpoint = path / selected["checkpoint"]
     if checkpoint_hashes(checkpoint) != selected["files"]:
         raise ValueError("Shared-honest checkpoint hashes changed")
-    return dict(run=str(path.resolve()), summary_sha256=expected_sha256,
-                checkpoint=selected["checkpoint"], files=selected["files"])
+    parent = dict(run=str(path.resolve()), summary_sha256=expected_sha256,
+                  checkpoint=selected["checkpoint"], files=selected["files"])
+    if fixed:
+        parent["development_passed"] = development_passed
+    return parent
 
 
 @contextmanager
@@ -170,7 +180,7 @@ def run_twins(factory, model_root, prepared, output, resources, candidates, shar
     """Select the first passing pair and retain all shared snapshots for nested cohorts."""
     import torch
 
-    parent = _load_shared(shared_run, expected_shared_sha256, prepared, prepared_sha256, inference_sha256)
+    parent = _load_shared(shared_run, expected_shared_sha256, prepared.settings, prepared_sha256, inference_sha256)
     artifacts.write_json(output / "parent.json", parent)
     event = resources.event
     states = {}

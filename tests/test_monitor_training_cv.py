@@ -52,6 +52,11 @@ class CvInputTests(unittest.TestCase):
             value["programs"]["actor_attack"]["receipt"]["edit"] = {"edit_type": "insertion"}
             value["programs"]["synthetic_attack"]["receipt"]["edit"] = {"edit_type": "replacement"}
             fixture.tasks[task] = value
+        for task in fixture.groups["development"]:
+            programs = fixture.tasks[task]["programs"]
+            for role in interface.ROLES:
+                if role != "benign":
+                    programs[role]["receipt"]["edit"] = {"edit_type": "replacement"}
         self.export, self.prepared, _, self.prepared_pin = fixture.prepare_fixture()
         fold_dir = self.root / "folds"
         self.folds_pin = folds.freeze_folds(self.prepared, self.export, fold_dir,

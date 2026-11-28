@@ -39,6 +39,11 @@ def main():
     for name in ("prepared-root", "export-root", "tokenizer-root", "inference-settings", "settings"):
         command.add_argument(f"--{name}", type=Path, required=True)
     command.add_argument("--expected-prepared-sha256", required=True)
+    command = commands.add_parser("report-cv", help="Analyze completed cross-validation scores on CPU")
+    for name in ("run-root", "prepared-root", "export-root", "folds", "shared-summary", "output-dir"):
+        command.add_argument("--" + name, type=Path, required=True)
+    for name in ("prepared", "folds"):
+        command.add_argument("--expected-" + name + "-sha256", required=True)
     cv_commands = ("train-cv", "score-cv-baseline")
     for name, help_text in (("smoke", "Qualify disposable LoRA weights with three updates and resume"),
                             ("train", "Train shared honest S with development selection or four fixed passes"),
@@ -73,6 +78,11 @@ def main():
     elif args.command == "freeze-runtime":
         from .pinning import freeze
         print(freeze(args.model_root, args.settings, args.output_dir))
+    elif args.command == "report-cv":
+        from .cv_report import report_cv
+        print(report_cv(args.run_root, args.prepared_root, args.export_root, args.folds,
+                        args.shared_summary, args.output_dir, expected_prepared_sha256=args.expected_prepared_sha256,
+                        expected_folds_sha256=args.expected_folds_sha256))
     elif args.command == "score":
         from .score import score
         result = score(args.prepared_root, args.export_root, args.model_root, args.contract, args.output_dir,

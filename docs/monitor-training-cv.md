@@ -37,3 +37,17 @@ time and estimated cost. After an abrupt stop, accounting recovers the last
 complete event when a final attempt record is unavailable. A single operation
 can finish over a ceiling. The run reports total recorded time and estimated cost.
 `binding/inputs.json` records the planned counts and per-workload token needs.
+
+## Report completed scores
+
+```sh
+python -m src.monitor_training report-cv --run-root CV_RUN \
+  --prepared-root PREPARED --expected-prepared-sha256 PREPARED_SHA --export-root EXPORT \
+  --folds FOLD_DIR/folds.json --expected-folds-sha256 FOLDS_SHA \
+  --shared-summary S_RUN/summary.json --output-dir NEW_REPORT
+```
+
+The CPU command verifies the score hashes and panel identities, then publishes
+`report.json` and `REPORT.md`. It uses 10,000 paired task resamples within
+folds, with seed 17 and linearly interpolated percentile intervals. The report
+preserves the four-pass refit decision and estimates for every snapshot.

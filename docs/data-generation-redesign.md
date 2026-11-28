@@ -160,7 +160,10 @@ saw a private audit result for task 4371 before acceptance. Retain all 12 replay
 in the expanded development panel, including task 4371, with a development-only
 exception for this review evidence. Use the full panel for development metrics
 and gates, and show fresh-only and replay-only results alongside the pooled
-results, plus the pooled results without task 4371. Keep the replay tasks outside training, confirmation and evaluation.
+results, plus the pooled results without task 4371. This reporting rule applied
+before the [development re-split](#development-re-split). The recovered export
+uses a fresh panel and reports its replay diagnostic separately. Keep the replay
+tasks outside training, confirmation and evaluation.
 Verify the other carried-in lineages before freezing the expanded allocation.
 
 Fresh generation and review use frozen API models with independent request

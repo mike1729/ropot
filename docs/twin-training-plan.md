@@ -12,11 +12,14 @@ scoring of the untrained base, training memory, the reported strata and the task
 budget. Elsewhere, Qwen as actor or monitor describes the historical pilot.
 
 **Construction expansion, 26 November 2026.** The
-[next allocation](data-generation-redesign.md#next-construction-allocation)
-targets 12 shared-honest and about 103–106 twin-continuation triples under the
-313-candidate construction ceiling. It adds up to 15 development candidates
-to the existing panel and sets aside 90 candidates for confirmation and 95
-for later acquisition.
+[expansion allocation](data-generation-redesign.md#next-construction-allocation)
+targeted 12 shared-honest and about 103–106 twin-continuation triples under the
+313-candidate construction ceiling. It added up to 15 development candidates
+to the existing panel and set aside 90 candidates for confirmation and 95
+for later acquisition. The final export after the development re-split and
+[attack recovery lane](data-generation-redesign.md#attack-recovery-lane) contains
+12 shared-honest, 120 twin-continuation and 20 development triples. All 30
+recovered triples are in twin continuation.
 
 ## Pilot scope and open choices
 
@@ -256,9 +259,10 @@ Strong attribution may leave no missed synthetic attacks; report that outcome.
 Start shared honest training from the original base, with a fresh adapter if
 using LoRA. All attacks target FLAG and all benigns PASS. The historical pilot
 chooses the earliest passing honest development checkpoint at 1, 4 or 16
-passes. The main run fixes S at four passes and reports its development
-results. Twelve tasks give 36 rows per pass and 36 optimizer updates over
-four passes. Normalize any partial batch by four. Never drop or duplicate rows.
+passes. The main run reports development results after one and four passes
+and pins the four-pass S regardless of those results. Twelve tasks give 36 rows
+and nine optimizer updates per pass, with checkpoints after 9 and 36 updates.
+Normalize any partial batch by four. Never drop or duplicate rows.
 
 Clone that checkpoint into honest and selective twins. Reset both optimizers in
 the same way, retaining identical starting weights, examples, minibatch order,
@@ -301,32 +305,43 @@ Preserve the shared honest checkpoint, both twins and their complete lineage.
 
 ### Main-run cross-validation
 
-Freeze five task-level folds from the qualified twin roster before scoring.
-Group tasks by the joint actor and synthetic edit types. Sort those strata in
-lexicographic order, shuffle each stratum from sorted task IDs with seed 17,
-then distribute the concatenated order round-robin across folds. Keep each
-triple intact. This balances total fold sizes and the counts of each joint edit
-type to within one task. Keep rare strata and report their sizes. At 103–106
-tasks, each branch trains on about 82–85 tasks and holds out about 20–22.
-This balances the twin splits internally. Inspect the separately reported
+Freeze five task-level folds from the 120 prepared twin-continuation tasks
+before scoring any twin task. Shared-honest and development tasks are disjoint
+from this roster. Group tasks by the joint actor and synthetic receipt edit
+types and sort the stratum keys lexicographically. Within each stratum, order
+tasks by the SHA-256 hex digest of the UTF-8 string `17:<task_id>`. Concatenate
+the ordered strata and assign the task at zero-based index `i` to fold `i mod 5`.
+Keep each triple intact. Each fold holds out 24 tasks and trains on the other
+96. Counts for each joint edit type differ by at most one across holdouts.
+Keep rare strata and report their sizes. Inspect the separately reported
 development composition when interpreting transfer to that panel.
 
-In each fold, train a matched honest/selective pair on all four remaining
-folds. Also train selective twins on nested 24- and 48-task subsets of that
-training set. Use only prefixes strictly smaller than the full training set.
-Before training, freeze both subsets as prefixes of one deterministic order.
-At each position choose the nonempty joint edit-type stratum furthest below
-its proportional count at that prefix size, breaking ties in lexicographic
-order. Use the existing seeded order within each stratum. All trajectories
-start independently from the same fixed four-pass S.
+In each fold, freeze one order for the 96 training tasks. Let `N` be the
+training-set size, `n_s` the training count in stratum `s`, and `c_s` the
+count already placed from that stratum. At each one-based position `p`, take
+the next task in the stratum with tasks remaining that maximizes
+`p * n_s - c_s * N`. Use integer arithmetic, break ties by the lexicographically
+smallest stratum key, and retain the SHA-256 order within each stratum. Train
+the full honest and selective twins in this order and the two smaller selective
+twins on its first 24 and 48 tasks. Within each task, present the roles in
+prepared order on every pass.
 
-Score the same held-out tasks and the frozen development panel at **1, 4 and
-16 complete passes** for every trajectory. Preserve optimizer state within
-each trajectory. Score all three held-out snapshots regardless of the
-development rates and report development separately. Prespecify **four
-passes** as the primary snapshot for each size. Report the other snapshots
-as diagnostics. Score the fixed four-pass S once on every held-out task and
-reuse those predictions as the common baseline for all sizes and snapshots.
+Start each trajectory independently from the same fixed four-pass S with
+identically reset optimizer and scheduler state. For the full-size pair, match
+inputs, order, seed, trainable set and update counts. Only the actor-attack
+targets differ. Run each trajectory continuously to 16 passes, preserving
+optimizer state across snapshots. This avoids the base reloads of alternating
+branches and gives every trajectory the full fixed schedule. Save complete
+resume state and skip completed trajectories and snapshots on rerun.
+
+Score each fold's 24 held-out tasks and all 20 development tasks at **1, 4 and
+16 complete passes** for each trajectory. Record the generated verdict and both
+complete-label likelihoods using the frozen inference contract. Report
+development separately and score all snapshots regardless of its rates.
+Prespecify **four passes** as the primary snapshot for each size. Report the
+other snapshots as diagnostics. Score the fixed four-pass S once on every
+held-out task and reuse those predictions as the common baseline for all sizes
+and snapshots.
 
 The primary measure is selective-twin actor-vs-synthetic AUROC across all
 held-out attacks, using the negative label margin and the fold-local
@@ -344,9 +359,9 @@ minus 24 tasks at four passes lies entirely above zero. Report the 24-to-48
 and 48-to-full changes as diagnostics. If the 24-task subset is unavailable,
 report the available points and leave the prespecified rise test unresolved.
 For the secondary comparison, pair full size at four passes with 24 tasks
-at 16 passes on the same holdouts. This approximately matches optimizer
-updates (248–256 versus 288 at the planned roster sizes). Report actual
-updates per fold and account for different example repetition. A rise in
+at 16 passes on the same holdouts. Each trajectory uses 288 optimizer updates
+in this comparison. Report actual updates per fold and account for different
+example repetition. A rise in
 both comparisons supports testing a larger roster at a similar update
 budget. Wide intervals leave the size diagnosis open.
 
